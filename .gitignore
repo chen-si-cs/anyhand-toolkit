@@ -13,4 +13,4 @@ outputs/
 *.part
 *.part.json
 notebooks/*_executed.ipynb
-
+docs/
