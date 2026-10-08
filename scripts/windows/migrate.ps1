@@ -1,19 +1,24 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('discover', 'fill', 'run', 'status', 'prepare-card', 'publish-card', 'retry-quarantine')]
+    [ValidateSet('discover', 'fill', 'run', 'status', 'prepare-card', 'publish-card', 'retry-quarantine', 'repair-layout', 'reset-smoke')]
     [string]$Action,
     [Parameter(Mandatory = $true)]
     [string]$Config,
     [ValidateRange(0, 2147483647)]
     [int]$MaxBundles = 0,
     [switch]$NoProgress,
-    [string]$PythonExe
+    [string]$PythonExe,
+    [switch]$DryRun,
+    [switch]$DeleteHFFiles
 )
 
 $ErrorActionPreference = 'Stop'
-if (($MaxBundles -gt 0 -or $NoProgress) -and $Action -notin @('fill', 'run')) {
-    throw 'MaxBundles and NoProgress apply only to fill or run.'
+if ($DryRun -and $Action -notin @('repair-layout', 'reset-smoke')) { throw 'DryRun applies only to repair-layout or reset-smoke.' }
+if ($DeleteHFFiles -and $Action -ne 'reset-smoke') { throw 'DeleteHFFiles applies only to reset-smoke.' }
+if ($MaxBundles -gt 0 -and $Action -notin @('fill', 'run', 'reset-smoke')) {
+    throw 'MaxBundles applies only to fill, run, or reset-smoke.'
 }
+if ($NoProgress -and $Action -notin @('fill', 'run')) { throw 'NoProgress applies only to fill or run.' }
 $toolkitRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $configPath = (Resolve-Path -LiteralPath $Config).Path
 $venvPath = Join-Path $toolkitRoot '.venv-transfer'
@@ -83,7 +88,7 @@ try {
             [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($dvTokenPointer)
         }
     }
-    if ($Action -in @('run', 'publish-card')) {
+    if (($Action -in @('run', 'publish-card', 'repair-layout') -or ($Action -eq 'reset-smoke' -and $DeleteHFFiles)) -and -not $DryRun) {
         & $pythonPath -c 'from huggingface_hub import get_token; import sys; sys.exit(0 if get_token() else 1)'
         if ($LASTEXITCODE -ne 0) {
             Write-Host 'Authenticate with an HF token that can write to your target dataset.'
@@ -94,6 +99,8 @@ try {
     $transferArguments = @('-m', 'anyhand_toolkit.transfer', $Action, '--config', $configPath)
     if ($MaxBundles -gt 0) { $transferArguments += @('--max-bundles', $MaxBundles.ToString()) }
     if ($NoProgress) { $transferArguments += '--no-progress' }
+    if ($DryRun) { $transferArguments += '--dry-run' }
+    if ($DeleteHFFiles) { $transferArguments += '--delete-hf-files' }
     & $pythonPath @transferArguments
     $transferExitCode = $LASTEXITCODE
 }

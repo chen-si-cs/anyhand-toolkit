@@ -16,6 +16,7 @@ from .transfer_source import (atomic_json, discover, validate_catalogue, downloa
                               DownloadIntegrityError)
 from .transfer_state import State
 from .transfer_progress import StageBars, tqdm
+from .transfer_layout import LayoutCollisionError
 
 
 DEFAULTS = dict(dataverse_url="https://dataverse.harvard.edu", version=":latest-published",
@@ -205,6 +206,8 @@ class Runner:
             self.state.register_index(row["id"], result["members"])
             self.progress.update("Inner shards", 0, len(result["members"]), "shard")
             log(f"Indexed dv-{row['id']}: {len(result['members'])} inner shards")
+        except LayoutCollisionError:
+            raise  # A naming conflict is not a corrupt source archive.
         except Exception as exc:
             self.quarantine(path, dict(bundle_id=row["id"], stage="outer-index"), exc)
             self.state.quarantine_bundle(row["id"], str(exc))
@@ -304,7 +307,59 @@ class Runner:
             self.progress.update("HF uploads confirmed", number, len(rows), "shard")
         self.docs(publish=True)
 
+    def require_source_layout(self):
+        changes = self.state.layout_plan()
+        if any(row["status"] == "uploaded" for row in changes):
+            raise RuntimeError("Uploaded shards use the old HF layout. Run 'repair-layout' or 'reset-smoke --delete-hf-files' with the same --config, then resume")
+        self.state.apply_layout_changes(changes)
+
+    def repair_paths(self, dry_run=False):
+        changes = self.state.layout_plan()
+        path = self.root / "reports/layout-plan.json"
+        atomic_json(path, changes)
+        for row in changes[:20]:
+            log(f"LAYOUT {row['old_path']} -> {row['new_path']} ({row['status']})")
+        log(f"Layout plan: {len(changes)} path changes; {path}")
+        if dry_run:
+            return 0
+        from .transfer_hf import repair_layout, audit_remote
+        repair_layout(self.api, self.config, self.state, log=log,
+                      progress=lambda done, total: self.progress.update("HF paths repaired", done, total, "shard"))
+        head = audit_remote(self.api, self.config, self.state)
+        self.state.mark_remote_audit(head)
+        self.docs(publish=True)
+        log("HF layout repaired, checkpoint paths updated, and dataset documentation published")
+        return 0
+
+    def reset_smoke(self, *, delete_hf_files=False, dry_run=False):
+        selected = set(self.selected_ids)
+        rows = [row for row in self.state.layout_plan(include_unchanged=True) if row["bundle_id"] in selected]
+        atomic_json(self.root / "reports/reset-smoke-plan.json",
+                    dict(bundle_ids=self.selected_ids, delete_hf_files=delete_hf_files, shards=rows))
+        log(f"Reset scope: bundle IDs {self.selected_ids}; {len(rows)} indexed shards; HF deletion={delete_hf_files}")
+        if dry_run:
+            return 0
+        if delete_hf_files:
+            from .transfer_hf import delete_smoke_files
+            delete_smoke_files(self.api, self.config, rows, log=log,
+                              progress=lambda done, total: self.progress.update("HF smoke paths cleared", done, total, "path"))
+        self.state.reset_bundles(self.selected_ids)
+        for row in rows:
+            if row["local_path"]:
+                remove_managed(self.root, self.root / row["local_path"])
+        for identifier in self.selected_ids:
+            source = self.root / "downloads" / f"dv-{identifier}.tar"
+            for suffix in ("", ".part", ".part.json"):
+                remove_managed(self.root, source.with_name(source.name + suffix))
+            self._verified_bundles.pop(identifier, None)
+        self.cleanup_orphans()
+        self.state.event("reset-smoke", dict(bundle_ids=self.selected_ids, delete_hf_files=delete_hf_files))
+        self.docs(publish=delete_hf_files)
+        log("Smoke checkpoints reset. Rerun 'run --max-bundles 1' to test the first bundle again")
+        return 0
+
     def execute(self, *, fill_only=False):
+        self.require_source_layout()
         self.bundle_progress()
         if self.max_id is not None:
             first = self.state.bundle(self.selected_ids[0])
@@ -351,9 +406,15 @@ class Runner:
 def cli_main(argv=None):
     parser = argparse.ArgumentParser(prog="anyhand-transfer", description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    for name in ("discover", "fill", "run", "status", "prepare-card", "publish-card", "retry-quarantine"):
+    for name in ("discover", "fill", "run", "status", "prepare-card", "publish-card", "retry-quarantine", "repair-layout", "reset-smoke"):
         command = sub.add_parser(name)
         command.add_argument("--config", required=True)
+        if name == "repair-layout":
+            command.add_argument("--dry-run", action="store_true", help="Write the local path-change plan without modifying HF")
+        if name == "reset-smoke":
+            command.add_argument("--max-bundles", type=int, default=1, help="Reset the first N pinned bundles (default: 1)")
+            command.add_argument("--delete-hf-files", action="store_true", help="Also delete checksum-matching smoke shard paths from HF")
+            command.add_argument("--dry-run", action="store_true", help="Write the reset plan without deleting files or resetting checkpoints")
         if name in {"fill", "run"}:
             command.add_argument("--max-bundles", type=int,
                                  help="Process only the first N bundles by Dataverse file ID; preserve the full catalogue")
@@ -394,7 +455,9 @@ def cli_main(argv=None):
                 raise FileNotFoundError("Run 'discover' first to pin the source bundle catalogue")
             catalogue = json.loads(catalogue_path.read_text(encoding="utf-8"))
             api = None
-            if args.action in {"run", "publish-card"}:
+            needs_api = args.action in {"run", "publish-card", "repair-layout"} or (
+                args.action == "reset-smoke" and args.delete_hf_files)
+            if needs_api and not getattr(args, "dry_run", False):
                 os.environ.setdefault("HF_XET_CACHE", str(root / "hf-xet-cache"))
                 os.environ.setdefault("HF_XET_CHUNK_CACHE_SIZE_BYTES", "0")
                 os.environ.setdefault("HF_XET_SHARD_CACHE_SIZE_LIMIT", str(4 * GIB))
@@ -410,6 +473,10 @@ def cli_main(argv=None):
                 api = HfApi(token=token)
             runner = Runner(config, catalogue, api=api, max_bundles=getattr(args, "max_bundles", None),
                             progress=not getattr(args, "no_progress", False))
+            if args.action == "repair-layout":
+                return runner.repair_paths(dry_run=args.dry_run)
+            if args.action == "reset-smoke":
+                return runner.reset_smoke(delete_hf_files=args.delete_hf_files, dry_run=args.dry_run)
             if args.action == "status":
                 print(json.dumps(runner.state.summary(), indent=2))
                 return 0
@@ -418,6 +485,8 @@ def cli_main(argv=None):
                 log("Quarantined items requeued; validated/uploaded records retained")
                 return 0
             if args.action in {"prepare-card", "publish-card"}:
+                if args.action == "publish-card":
+                    runner.require_source_layout()
                 if api and api.repo_info(config["repo_id"], repo_type="dataset").private:
                     raise ValueError("HF target must be public")
                 print(runner.docs(publish=args.action == "publish-card"))

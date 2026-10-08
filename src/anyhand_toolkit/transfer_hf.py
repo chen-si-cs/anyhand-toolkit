@@ -20,10 +20,130 @@ def remote_file(api, repo_id, path, revision):
     return int(file.size), sha
 
 
+def remote_identities(api, repo_id, paths, revision):
+    files = api.get_paths_info(repo_id, paths, repo_type="dataset", revision=revision)
+    result = {}
+    for file in files:
+        lfs = getattr(file, "lfs", None)
+        if not lfs:
+            raise RuntimeError(f"HF did not expose a SHA-256 for {file.path}")
+        sha = lfs.get("sha256") if isinstance(lfs, dict) else lfs.sha256
+        result[file.path] = int(file.size), sha
+    return result
+
+
 def confirm_remote(api, repo_id, path, size, sha, revision):
     observed = remote_file(api, repo_id, path, revision)
     if observed != (size, sha):
         raise RuntimeError(f"HF size/SHA-256 confirmation failed for {path}; local cache retained")
+
+
+def repair_layout(api, config, state, *, progress=None, log=print):
+    """Rename verified uploaded shards through server-side LFS copy/delete."""
+    from huggingface_hub import CommitOperationCopy, CommitOperationDelete
+    changes = state.layout_plan()
+    uploaded = [row for row in changes if row["status"] == "uploaded"]
+    if api.repo_info(config["repo_id"], repo_type="dataset").private:
+        raise ValueError("HF target must be public")
+    if progress:
+        progress(0, len(uploaded))
+    for offset in range(0, len(uploaded), 50):
+        batch = uploaded[offset:offset + 50]
+        for attempt in range(config["network_retries"]):
+            try:
+                head = api.repo_info(config["repo_id"], repo_type="dataset", revision="main").sha
+                operations = []
+                paths = [path for row in batch for path in (row["old_path"], row["new_path"])]
+                observed = remote_identities(api, config["repo_id"], paths, head)
+                # Verify all paths in the batch before submitting any changes.
+                for row in batch:
+                    expected = row["size_bytes"], row["sha256"]
+                    old, new = observed.get(row["old_path"]), observed.get(row["new_path"])
+                    if new is not None and new != expected:
+                        raise ValueError(f"Destination collision: {row['new_path']}; refusing to overwrite")
+                    if old is not None and old != expected:
+                        raise ValueError(f"Source checksum changed: {row['old_path']}; refusing to remove it")
+                    if old is None and new is None:
+                        raise ValueError(f"Neither old nor new uploaded shard exists: {row['old_path']}")
+                    if new is None:
+                        operations.append(CommitOperationCopy(src_path_in_repo=row["old_path"],
+                                                              path_in_repo=row["new_path"], src_revision=head))
+                    if old is not None:
+                        operations.append(CommitOperationDelete(path_in_repo=row["old_path"]))
+                oid = head
+                if operations:
+                    commit = api.create_commit(repo_id=config["repo_id"], repo_type="dataset", revision="main",
+                                               parent_commit=head, operations=operations,
+                                               commit_message="Preserve source splits and rename AnyHand categories")
+                    oid = commit.oid
+                confirmed = remote_identities(api, config["repo_id"], paths, oid)
+                for row in batch:
+                    if confirmed.get(row["new_path"]) != (row["size_bytes"], row["sha256"]):
+                        raise RuntimeError(f"Renamed shard size/SHA-256 mismatch: {row['new_path']}")
+                    if row["old_path"] in confirmed:
+                        raise RuntimeError(f"Old shard path still exists: {row['old_path']}")
+                state.apply_layout_changes(batch, commit=oid)
+                for row in batch:
+                    log(f"MOVED {row['old_path']} -> {row['new_path']}")
+                    state.event("layout-repaired", dict(old_path=row["old_path"], path=row["new_path"], commit_oid=oid))
+                if progress:
+                    progress(offset + len(batch), len(uploaded))
+                break
+            except ValueError:
+                raise
+            except Exception as exc:
+                if attempt + 1 == config["network_retries"]:
+                    raise
+                log(f"HF layout repair retry {attempt + 1}: {type(exc).__name__}")
+                time.sleep(min(2 ** attempt, 30))
+    state.apply_layout_changes([row for row in changes if row["status"] != "uploaded"])
+    return len(changes)
+
+
+def delete_smoke_files(api, config, rows, *, progress=None, log=print):
+    """Delete only checksum-matching old/new paths owned by selected shards."""
+    from huggingface_hub import CommitOperationDelete
+    if api.repo_info(config["repo_id"], repo_type="dataset").private:
+        raise ValueError("HF target must be public")
+    owned = {}
+    for row in rows:
+        for path in {row["old_path"], row["new_path"]}:
+            owned[path] = row
+    paths = sorted(owned)
+    if progress:
+        progress(0, len(paths))
+    for offset in range(0, len(paths), 100):
+        batch = paths[offset:offset + 100]
+        for attempt in range(config["network_retries"]):
+            try:
+                head = api.repo_info(config["repo_id"], repo_type="dataset", revision="main").sha
+                observed = remote_identities(api, config["repo_id"], batch, head)
+                operations = []
+                for path, identity in observed.items():
+                    row = owned[path]
+                    if not row["sha256"] or identity != (row["size_bytes"], row["sha256"]):
+                        raise ValueError(f"HF file does not match smoke checkpoint: {path}; refusing to delete it")
+                    operations.append(CommitOperationDelete(path_in_repo=path))
+                oid = head
+                if operations:
+                    commit = api.create_commit(repo_id=config["repo_id"], repo_type="dataset", revision="main",
+                                               parent_commit=head, operations=operations,
+                                               commit_message="Reset verified AnyHand smoke-test shards")
+                    oid = commit.oid
+                if api.get_paths_info(config["repo_id"], batch, repo_type="dataset", revision=oid):
+                    raise RuntimeError("Some selected smoke shard paths still exist after deletion")
+                for operation in operations:
+                    log(f"DELETED HF {operation.path_in_repo}")
+                if progress:
+                    progress(offset + len(batch), len(paths))
+                break
+            except ValueError:
+                raise
+            except Exception as exc:
+                if attempt + 1 == config["network_retries"]:
+                    raise
+                log(f"HF smoke deletion retry {attempt + 1}: {type(exc).__name__}")
+                time.sleep(min(2 ** attempt, 30))
 
 
 def upload_one(api, config, row, path, *, log=print):
@@ -122,11 +242,12 @@ Every sample's RGB, depth, and annotation were decoded and checked locally;
 PNG checksums and TAR end markers were checked. Optional masks were checked
 when present. Upload size and SHA-256 were confirmed through HF metadata.
 
-Files are stored under `data/dv-<Dataverse-file-id>/<original-member-name>`.
-The extra directory preserves provenance and avoids shard-name collisions.
+Files preserve source split folders, for example `data/train/single/000000.tar`.
+Category folders are renamed: `dpx` becomes `single`, `gxl-indoor` becomes
+`interact-indoor`, and `gxl-ourdoor`/`gxl-outdoor` become `interact-outdoor`.
 `manifests/shards.jsonl` lists paths, sizes, sample counts, SHA-256, and source
-bundle/member identifiers. It does not define train/validation/test splits;
-use the original release's split definitions.
+directory/bundle/member identifiers. Split labels are copied from explicit
+source folders when available; use the original release's split definitions.
 
 ## Format
 
@@ -157,12 +278,12 @@ hf download {config['repo_id']} --repo-type dataset --include "data/**/*.tar" --
 
 ```python
 from anyhand_toolkit import Shard
-with Shard("data/data/dv-FILE_ID/SHARD.tar") as shard:
+with Shard("data/data/train/single/000000.tar") as shard:
     sample = shard[0]
 rgb, depth_m, labels = sample.rgb, sample.depth_m, sample.annotation
 ```
 
-Replace FILE_ID/SHARD with a path from the manifest. The download command
+Replace the example with a path from the manifest. The download command
 preserves the repository's `data/` prefix. For a small subset, pass exact paths
 to `hf download` rather than downloading all TARs. Automatic dataset preview
 is disabled because the original annotation format uses legacy pickle.

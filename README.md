@@ -429,7 +429,57 @@ processes; uploads stay sequential. Stage bars reset for each file. Use an
 interactive terminal for multiple lines; redirected output suppresses the
 toolkit bars. Add `-NoProgress` to disable bars for `fill` or `run`.
 
-### 4. Resume and handle problematic archives
+### 4. Reset the smoke test or repair the HF layout
+
+The release preserves the Dataverse split folders and renames category folders:
+`dpx` -> `single`, `gxl-indoor` -> `interact-indoor`, and
+`gxl-ourdoor`/`gxl-outdoor` -> `interact-outdoor`. For example,
+`train/dpx/000000_000009.tar` containing `000000.tar` uploads as
+`data/train/single/000000.tar`. Original directories, bundle IDs, and member
+names remain in the manifest. Duplicate destination names stop indexing.
+
+To delete the first smoke bundle's verified HF files and reset its local
+checkpoints, stop the uploader and use the **same config and work directory**:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate.ps1 -Action reset-smoke -Config .\transfer.local.json -MaxBundles 1 -DeleteHFFiles
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate.ps1 -Action run -Config .\transfer.local.json -MaxBundles 1
+```
+
+Linux equivalent:
+
+```bash
+bash scripts/linux/migrate.sh reset-smoke --config transfer.local.json --max-bundles 1 --delete-hf-files
+bash scripts/linux/migrate.sh run --config transfer.local.json --max-bundles 1
+```
+
+Reset deletes only old/new shard paths belonging to the first pinned bundle
+whose remote size/SHA-256 match its checkpoint, then clears its local cache
+and shard state. Other bundles and unrelated HF files are preserved. It works
+if you already deleted the smoke files manually. Omit `-DeleteHFFiles` or
+`--delete-hf-files` for a local-only reset; it leaves HF files untouched.
+Add `-DryRun` or `--dry-run` to write `reports/reset-smoke-plan.json` without
+deleting or resetting anything. HF documentation is refreshed after a remote
+reset; the pinned source catalogue is retained, so do not rediscover.
+
+To keep existing validated uploads and only change their paths instead:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate.ps1 -Action repair-layout -Config .\transfer.local.json
+```
+
+```bash
+bash scripts/linux/migrate.sh repair-layout --config transfer.local.json
+```
+
+Repair copies LFS objects on HF's server and removes the old paths in the same
+commit. It verifies size/SHA-256 and updates checkpoints, manifest, and card,
+without downloading or re-uploading the TAR payloads. It resumes if the remote
+move completed before the local checkpoint update. Use `-DryRun`/`--dry-run`
+to inspect `reports/layout-plan.json` first. Upgraded runs with legacy uploaded
+paths stop until you repair them or reset the smoke test.
+
+### 5. Resume and handle problematic archives
 
 Rerun the same `run` command after interruption. Dataverse downloads resume
 through `.part` files, SQLite preserves validation/upload state, and matching

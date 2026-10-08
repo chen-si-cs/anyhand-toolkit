@@ -6,8 +6,10 @@ usage() {
     cat <<'USAGE'
 Usage: bash scripts/linux/migrate.sh ACTION --config PATH [OPTIONS]
 
-Actions: discover, prepare-card, fill, run, status, publish-card, retry-quarantine
+Actions: discover, prepare-card, fill, run, status, publish-card, retry-quarantine, repair-layout, reset-smoke
 For fill/run: --max-bundles 1 tests the first big TAR; --no-progress disables bars.
+For repair-layout: --dry-run writes the local path-change plan without HF writes.
+For reset-smoke: --max-bundles 1 resets the first bundle; --delete-hf-files also removes its verified HF files.
 Uses active Conda/venv, or creates .venv-transfer with python3 (Python 3.10+).
 ANYHAND_PYTHON can select an interpreter explicitly.
 Missing draft Dataverse credentials and HF login are prompted locally.
@@ -22,10 +24,16 @@ for arg in "$@"; do
 done
 action=$1
 case "$action" in
-    discover|prepare-card|fill|run|status|publish-card|retry-quarantine) ;;
+    discover|prepare-card|fill|run|status|publish-card|retry-quarantine|repair-layout|reset-smoke) ;;
     *) usage; exit 2 ;;
 esac
 cli_args=("$@")
+dry_run=false
+delete_hf_files=false
+for arg in "$@"; do
+    if [[ "$arg" == '--dry-run' ]]; then dry_run=true; fi
+    if [[ "$arg" == '--delete-hf-files' ]]; then delete_hf_files=true; fi
+done
 config=''
 for ((i=1; i<${#cli_args[@]}; i++)); do
     case "${cli_args[$i]}" in
@@ -72,7 +80,7 @@ if [[ "$action" == discover || "$action" == fill || "$action" == run ]]; then
         export DATAVERSE_TOKEN
     fi
 fi
-if [[ "$action" == run || "$action" == publish-card ]]; then
+if [[ "$dry_run" == false && ( "$action" == run || "$action" == publish-card || "$action" == repair-layout || ( "$action" == reset-smoke && "$delete_hf_files" == true ) ) ]]; then
     if ! "$python_bin" -c 'from huggingface_hub import get_token; import sys; sys.exit(0 if get_token() else 1)'; then
         [[ -t 0 ]] || fail 'Authenticate interactively with hf auth login, or supply HF_TOKEN locally.'
         printf 'Authenticate with an HF token that can write to your dataset.\n'

@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from .transfer_layout import shard_remote_path, source_directory, check_unique_paths
 
 
 class State:
@@ -55,13 +56,47 @@ class State:
         return json.loads(row["metadata"])
 
     def register_index(self, identifier, members):
+        planned = self.layout_plan(include_unchanged=True)
+        source = self.bundle(identifier)
+        planned.extend(dict(bundle_id=identifier, name=member["name"],
+                            new_path=shard_remote_path(source, member["name"])) for member in members)
+        check_unique_paths(planned)
         with self.db:
             for ordinal, member in enumerate(members):
-                remote = f"data/dv-{identifier}/{member['name']}"
+                remote = shard_remote_path(source, member["name"])
                 self.db.execute("""INSERT OR IGNORE INTO shards
                   (bundle_id,name,ordinal,offset,size_bytes,remote_path) VALUES (?,?,?,?,?,?)""",
                   (identifier, member["name"], ordinal, member["offset"], member["size_bytes"], remote))
             self.db.execute("UPDATE bundles SET indexed=1,status='indexed' WHERE id=?", (identifier,))
+
+    def layout_plan(self, include_unchanged=False):
+        result = []
+        sources = {}
+        for row in self.db.execute("SELECT * FROM shards ORDER BY bundle_id,ordinal"):
+            if row["bundle_id"] not in sources:
+                sources[row["bundle_id"]] = self.bundle(row["bundle_id"])
+            result.append({**dict(row), "old_path": row["remote_path"],
+                           "new_path": shard_remote_path(sources[row["bundle_id"]], row["name"])})
+        check_unique_paths(result)
+        return result if include_unchanged else [row for row in result if row["old_path"] != row["new_path"]]
+
+    def apply_layout_changes(self, changes, commit=None):
+        if any(row["status"] == "uploaded" for row in changes) and not commit:
+            raise ValueError("Uploaded paths require a verified remote commit before checkpoint updates")
+        with self.db:
+            for row in changes:
+                self.db.execute("UPDATE shards SET remote_path=?,commit_oid=COALESCE(?,commit_oid) WHERE bundle_id=? AND name=?",
+                                (row["new_path"], commit if row["status"] == "uploaded" else None,
+                                 row["bundle_id"], row["name"]))
+            if changes:
+                self.db.execute("DELETE FROM settings WHERE key='remote_audit_commit'")
+
+    def reset_bundles(self, identifiers):
+        with self.db:
+            for identifier in identifiers:
+                self.db.execute("DELETE FROM shards WHERE bundle_id=?", (identifier,))
+                self.db.execute("UPDATE bundles SET status='pending',indexed=0,error=NULL WHERE id=?", (identifier,))
+            self.db.execute("DELETE FROM settings WHERE key='remote_audit_commit'")
 
     def next_shard(self, max_id=None):
         return self.db.execute("""SELECT shards.* FROM shards JOIN bundles ON bundles.id=shards.bundle_id
@@ -125,8 +160,10 @@ class State:
         with Path(path).open("w", encoding="utf-8") as stream:
             for row in self.rows("uploaded"):
                 source = self.bundle(row["bundle_id"])
+                folder = row["remote_path"].split("/")[1:-1]
+                split = folder[0] if folder and folder[0] in {"train", "test", "val", "validation", "eval"} else None
                 record = dict(path=row["remote_path"], size_bytes=row["size_bytes"], sha256=row["sha256"],
-                              samples=row["samples"], split=None,
+                              samples=row["samples"], split=split, dataverse_directory=source_directory(source),
                               dataverse_file_id=row["bundle_id"], dataverse_bundle=source["filename"],
                               member=row["name"], source_url=source["url"])
                 stream.write(json.dumps(record, ensure_ascii=False) + "\n")

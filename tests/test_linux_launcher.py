@@ -60,3 +60,9 @@ def test_existing_draft_token_is_forwarded_without_printing_it(tmp_path):
     assert result.returncode == 0
     assert calls[0]["has_dataverse_token"]
     assert token not in result.stdout + result.stderr
+
+
+def test_reset_dry_run_forwards_flags_without_requesting_credentials(tmp_path):
+    result, calls, _ = invoke(tmp_path, ["reset-smoke", "--max-bundles", "1", "--delete-hf-files", "--dry-run"], draft=True)
+    assert result.returncode == 0
+    assert calls[0]["args"][3:9] == ["reset-smoke", "--max-bundles", "1", "--delete-hf-files", "--dry-run", "--config"]

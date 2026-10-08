@@ -41,7 +41,7 @@ def record(payload):
 def test_discovery_pins_actual_files_checksum_and_license(monkeypatch):
     payload = dict(status="OK", data=dict(versionState="DRAFT", license={"name": "CC0", "uri": "https://creativecommons.org/publicdomain/zero/1.0/"},
                    metadataBlocks={"citation": {"fields": [{"typeName": "title", "value": "AnyHand"}]}},
-                   files=[{"dataFile": {"id": 123, "filename": "outer.tar", "filesize": 5000,
+                   files=[{"directoryLabel": "train/dpx", "dataFile": {"id": 123, "filename": "outer.tar", "filesize": 5000,
                             "checksum": {"type": "MD5", "value": "a" * 32}}},
                           {"dataFile": {"id": 124, "filename": "notes.txt"}}]))
     client = Client(Response(json_value=payload))
@@ -50,6 +50,7 @@ def test_discovery_pins_actual_files_checksum_and_license(monkeypatch):
     assert catalogue["is_draft"] and catalogue["version"] == ":draft"
     assert len(catalogue["bundles"]) == 1
     assert catalogue["bundles"][0]["checksum_type"] == "md5"
+    assert catalogue["bundles"][0]["directory"] == "train/dpx"
     assert catalogue["source_license"]["name"] == "CC0"
     assert client.calls[0][1]["params"]["persistentId"] == "doi:10.7910/DVN/VBYEK3"
     assert "token" not in json.dumps(catalogue).lower()

@@ -27,7 +27,7 @@ def catalogue(bundle):
     return dict(schema_version=1, persistent_id="doi:10.7910/DVN/TEST", version="1.0", is_draft=False,
                 title="AnyHand", base_url="https://dataverse.harvard.edu",
                 source_license={"name": "CC0", "uri": "https://creativecommons.org/publicdomain/zero/1.0/"},
-                bundles=[dict(id=123, filename=bundle.name, directory="", size_bytes=len(payload),
+                bundles=[dict(id=123, filename=bundle.name, directory="train/dpx", size_bytes=len(payload),
                               checksum_type="md5", checksum=hashlib.md5(payload).hexdigest(),
                               url="https://dataverse.harvard.edu/api/v1/access/datafile/123", restricted=False)])
 
@@ -80,8 +80,16 @@ class FakeHF:
         self.sha = f"commit-{len(self.uploads)}"
         return SimpleNamespace(oid=self.sha)
     def create_commit(self, **kwargs):
-        # Public card/manifest are intentionally kept separate from binary files.
-        return SimpleNamespace(oid="docs")
+        from huggingface_hub import CommitOperationCopy, CommitOperationDelete
+        updated = dict(self.files)
+        for operation in kwargs["operations"]:
+            if isinstance(operation, CommitOperationCopy):
+                updated[operation.path_in_repo] = self.files[operation.src_path_in_repo]
+            elif isinstance(operation, CommitOperationDelete):
+                del updated[operation.path_in_repo]
+        self.files = updated
+        self.sha += "-commit"
+        return SimpleNamespace(oid=self.sha)
 
 
 def test_full_validation_missing_count_depth_and_tar_end(tmp_path, sample):
@@ -283,7 +291,7 @@ def test_license_comes_from_source_or_fails(tmp_path):
 def test_first_bundle_limit_preserves_catalogue_and_unlimited_resume(tmp_path, sample, fill_first):
     standard, bundle = bundle_fixture(tmp_path, sample, count=3)
     cat = catalogue(bundle)
-    second = {**cat["bundles"][0], "id": 456,
+    second = {**cat["bundles"][0], "id": 456, "directory": "test/dpx",
               "url": "https://dataverse.harvard.edu/api/v1/access/datafile/456"}
     # Deliberately unsorted: first is defined by ID, not input order.
     cat["bundles"].insert(0, second)
@@ -304,7 +312,7 @@ def test_first_bundle_limit_preserves_catalogue_and_unlimited_resume(tmp_path, s
             assert hf.uploads == []
             assert runner.execute() == 0
         assert len(hf.uploads) == 3
-        assert all(path.startswith("data/dv-123/") for path in hf.uploads)
+        assert all(path.startswith("data/train/single/") for path in hf.uploads)
         assert "Complete transfer" not in (runner.root / "hf_docs/README.md").read_text()
         # Repeating the limited command never moves on to the second bundle.
         assert runner.execute() == 0
@@ -373,7 +381,7 @@ print(json.dumps(result))
 def test_restart_removes_completed_outer_leftovers_but_keeps_pending_download(tmp_path, sample, completed_status):
     standard, bundle = bundle_fixture(tmp_path, sample, count=1)
     cat = catalogue(bundle)
-    cat["bundles"].append({**cat["bundles"][0], "id": 456,
+    cat["bundles"].append({**cat["bundles"][0], "id": 456, "directory": "test/dpx",
                             "url": "https://dataverse.harvard.edu/api/v1/access/datafile/456"})
     runner = Runner(config(tmp_path / "work", pool=200), cat, max_bundles=1,
                     downloader=local_downloader(bundle), progress=False)
