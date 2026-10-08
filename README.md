@@ -292,6 +292,13 @@ The default cache holds at most **200 unuploaded standard TARs** (also bounded
 by 150 GiB). After HF confirms a shard's size and SHA-256, that local cached
 copy is deleted. The source Dataverse files are never changed.
 
+The runner downloads one big TAR at a time, processes its inner shards, and
+deletes that big TAR before starting the next. A full pool is uploaded before
+more shards are extracted. Restart cleanup removes completed outer bundles
+left behind by an interrupted deletion. The 200-file limit applies to the
+validated unuploaded pool; the active outer bundle, quarantined bad bytes,
+and upload caches have separate space requirements.
+
 ### 1. Prepare the machine and the HF dataset
 
 Install Git and 64-bit Python 3.10+ (3.12 recommended), or activate a Conda environment with a supported Python. Copy or

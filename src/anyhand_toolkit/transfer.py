@@ -252,6 +252,16 @@ class Runner:
         self.progress.update("Bundles processed", done, len(self.selected_ids), "bundle")
 
     def cleanup_orphans(self):
+        # A crash can occur after the final shard's state commit but before
+        # marking/deleting its outer bundle. Reconcile that boundary before
+        # downloading the next bundle, preserving all unfinished downloads.
+        indexed = self.state.db.execute("SELECT id FROM bundles WHERE indexed=1").fetchall()
+        for bundle in indexed:
+            if self.state.finish_bundle(bundle["id"]):
+                source = self.root / "downloads" / f"dv-{bundle['id']}.tar"
+                for suffix in ("", ".part", ".part.json"):
+                    path = source.with_name(source.name + suffix)
+                    remove_managed(self.root, path)
         known = {str(managed_path(self.root, self.root / row["local_path"]))
                  for status in ("ready", "uploaded") for row in self.state.rows(status) if row["local_path"]}
         for pattern in ("candidate-*.part", "ready-*.tar"):

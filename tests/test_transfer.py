@@ -367,3 +367,31 @@ print(json.dumps(result))
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["address_space_limit_bytes"] == 384 * 1024 ** 2
+
+
+@pytest.mark.parametrize("completed_status", ["done", "indexed"])
+def test_restart_removes_completed_outer_leftovers_but_keeps_pending_download(tmp_path, sample, completed_status):
+    standard, bundle = bundle_fixture(tmp_path, sample, count=1)
+    cat = catalogue(bundle)
+    cat["bundles"].append({**cat["bundles"][0], "id": 456,
+                            "url": "https://dataverse.harvard.edu/api/v1/access/datafile/456"})
+    runner = Runner(config(tmp_path / "work", pool=200), cat, max_bundles=1,
+                    downloader=local_downloader(bundle), progress=False)
+    try:
+        assert runner.execute(fill_only=True) == 0
+        # Emulate interruption just before marking done or just before unlink.
+        with runner.state.db:
+            runner.state.db.execute("UPDATE bundles SET status=? WHERE id=123", (completed_status,))
+        for suffix in ("", ".part", ".part.json"):
+            (runner.root / "downloads" / ("dv-123.tar" + suffix)).write_bytes(b"completed leftover")
+        unfinished = runner.root / "downloads/dv-456.tar.part"
+        unfinished.write_bytes(b"resume these bytes")
+        runner.close()
+        runner = Runner(config(tmp_path / "work", pool=200), cat, progress=False)
+        runner.cleanup_orphans()
+        assert not list((runner.root / "downloads").glob("dv-123.tar*"))
+        assert unfinished.read_bytes() == b"resume these bytes"
+        assert runner.state.next_bundle()["id"] == 456
+        assert runner.state.pool()[0] == 1
+    finally:
+        runner.close()
