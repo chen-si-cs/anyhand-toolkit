@@ -1,4 +1,4 @@
-"""Per-operation subprocess isolation, with Windows Job Object memory limits."""
+"""Per-operation subprocess isolation with Windows/Linux memory limits."""
 
 import json
 import os
@@ -75,7 +75,8 @@ def run_worker(request, scratch, *, timeout=300, memory_mib=2048, progress=None)
         root = Path(directory)
         request_path, reply_path, gate = root / "request.json", root / "reply.json", root / "go"
         progress_path = root / "progress.json"
-        request_path.write_text(json.dumps({**request, "progress_path": str(progress_path)}), encoding="utf-8")
+        request_path.write_text(json.dumps({**request, "progress_path": str(progress_path),
+                                           "memory_mib": memory_mib}), encoding="utf-8")
         seen = {}
 
         def read_progress():
@@ -94,6 +95,10 @@ def run_worker(request, scratch, *, timeout=300, memory_mib=2048, progress=None)
         # Do not give network credentials to archive workers.
         env = {k: v for k, v in os.environ.items()
                if k.upper() not in {"HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "DATAVERSE_TOKEN"}}
+        # Large BLAS thread pools can reserve more virtual address space than
+        # a Linux worker's memory budget before any archive is decoded.
+        for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            env[name] = "1"
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         job = None
         with (root / "log.txt").open("wb") as log:

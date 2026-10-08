@@ -3,6 +3,8 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tarfile
 from types import SimpleNamespace
 import pytest
@@ -343,3 +345,25 @@ def test_progress_snapshot_write_failure_never_fails_archive_work(tmp_path, monk
     reporter("Validate samples", 1, 2, "sample")
     reporter("Validate samples", 2, 2, "sample")
     assert reporter.values["Validate samples"] == [2, 2, "sample"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux address-space resource limit")
+def test_linux_worker_memory_limit_is_applied(tmp_path):
+    result = run_worker(dict(action="health"), tmp_path / "workers", memory_mib=512)
+    assert 0 < result["address_space_limit_bytes"] <= 512 * 1024 * 1024
+    assert result["numpy"] and result["pillow"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux inherited address-space resource limit")
+def test_linux_worker_preserves_a_tighter_inherited_soft_limit(tmp_path):
+    code = """
+import json, resource, sys
+from anyhand_toolkit.transfer_isolation import run_worker
+resource.setrlimit(resource.RLIMIT_AS, (384 * 1024 ** 2, 512 * 1024 ** 2))
+result = run_worker(dict(action='health'), sys.argv[1], memory_mib=1024)
+print(json.dumps(result))
+"""
+    result = subprocess.run([sys.executable, "-c", code, str(tmp_path / "workers")],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["address_space_limit_bytes"] == 384 * 1024 ** 2

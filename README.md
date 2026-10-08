@@ -487,3 +487,48 @@ To check a single standard shard in the same isolated worker:
 Run only one uploader per work directory/target repository. Keep `state.sqlite3`,
 `catalogue.json`, and reports after completion; they are small provenance and
 resume records. Files on Dataverse and confirmed files on HF are not deleted.
+
+## Migrate on a remote Linux machine
+
+Use Python 3.10+ (3.12 recommended), Bash, and `tmux`. Copy the current toolkit
+to the server or clone the updated repository after these scripts are pushed.
+Start tmux before activating Conda or a Python virtual environment:
+
+```bash
+tmux new -s anyhand-transfer
+cd ~/anyhand-toolkit
+conda activate anyhand-transfer  # an existing Python 3.10+ environment
+python -m pip install -e '.[transfer]'
+# Without Conda: python3 -m venv .venv-transfer; source .venv-transfer/bin/activate
+```
+
+Create `transfer.local.json` from the example if it does not already exist.
+Set your actual HF `repo_id` and a writable Linux `work_dir`, such as
+`/mnt/data/AnyHand-transfer`; keep `pool_size: 200`. The source, license,
+storage, and public-HF requirements described above also apply here.
+
+```bash
+bash scripts/linux/migrate.sh discover --config transfer.local.json
+bash scripts/linux/migrate.sh prepare-card --config transfer.local.json
+# First-big-TAR test:
+bash scripts/linux/migrate.sh run --config transfer.local.json --max-bundles 1
+# After success, continue with the same config and checkpoints:
+bash scripts/linux/migrate.sh run --config transfer.local.json
+```
+
+The Bash launcher uses active Conda/venv or creates `.venv-transfer`, and
+prompts locally for a missing draft Dataverse API token and HF login. Add
+`--no-progress` to `fill`/`run` for plain output. Use `fill --max-bundles 1`
+instead of `run` to inspect validated files before uploading.
+
+Detach with **Ctrl+B, then D** and reconnect with
+`tmux attach -t anyhand-transfer` after SSH login. Progress bars remain in that
+terminal. Run `status --config transfer.local.json` through the same launcher
+to inspect checkpoints when no transfer is running. tmux does not preserve
+ephemeral storage or extend cluster job allocations; use persistent storage.
+
+Linux archive workers use `RLIMIT_AS` to cap virtual address space before
+archive decoding, with the same configured timeout. The default memory budget
+is 2 GiB; inherited tighter limits are preserved. Worker BLAS thread pools
+use one thread. As on Windows, this is resource/process isolation and not an
+OS security sandbox for hostile code.

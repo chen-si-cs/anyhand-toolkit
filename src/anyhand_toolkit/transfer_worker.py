@@ -8,10 +8,27 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys
 import tarfile
 import time
 import warnings
 from .transfer_progress import WorkerProgress
+
+
+def limit_linux_memory(memory_mib):
+    """Cap this disposable worker's address space before processing archives."""
+    if sys.platform != "linux":
+        return None
+    import resource
+    limit = int(memory_mib) * 1024 * 1024
+    if limit <= 0:
+        raise ValueError("Worker memory budget must be positive")
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    for inherited in (soft, hard):
+        if inherited != resource.RLIM_INFINITY:
+            limit = min(limit, inherited)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    return resource.getrlimit(resource.RLIMIT_AS)[0]
 
 
 def check_tar_end(path, members):
@@ -152,13 +169,15 @@ def main():
         time.sleep(.05)
     try:
         request = json.loads(Path(args.request).read_text(encoding="utf-8"))
+        address_space_limit = limit_linux_memory(request.get("memory_mib", 2048))
         progress = WorkerProgress(request.get("progress_path"))
         if request["action"] == "index":
             result = index_bundle(request, progress)
         elif request["action"] == "health":
             import numpy
             from PIL import Image
-            result = {"numpy": numpy.__version__, "pillow": Image.__version__}
+            result = {"numpy": numpy.__version__, "pillow": Image.__version__,
+                      "address_space_limit_bytes": address_space_limit}
         elif request["action"] == "extract":
             result = extract_and_validate(request, progress)
         elif request["action"] == "validate":

@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Use Bash explicitly: bash scripts/linux/migrate.sh run --config transfer.local.json
+set -euo pipefail
+
+usage() {
+    cat <<'USAGE'
+Usage: bash scripts/linux/migrate.sh ACTION --config PATH [OPTIONS]
+
+Actions: discover, prepare-card, fill, run, status, publish-card, retry-quarantine
+For fill/run: --max-bundles 1 tests the first big TAR; --no-progress disables bars.
+Uses active Conda/venv, or creates .venv-transfer with python3 (Python 3.10+).
+ANYHAND_PYTHON can select an interpreter explicitly.
+Missing draft Dataverse credentials and HF login are prompted locally.
+USAGE
+}
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+if [[ $# -eq 0 ]]; then usage; exit 2; fi
+for arg in "$@"; do
+    if [[ "$arg" == '-h' || "$arg" == '--help' ]]; then usage; exit 0; fi
+done
+action=$1
+case "$action" in
+    discover|prepare-card|fill|run|status|publish-card|retry-quarantine) ;;
+    *) usage; exit 2 ;;
+esac
+cli_args=("$@")
+config=''
+for ((i=1; i<${#cli_args[@]}; i++)); do
+    case "${cli_args[$i]}" in
+        --config)
+            if ((i+1 >= ${#cli_args[@]})); then fail '--config needs a path'; fi
+            config=${cli_args[$((i+1))]}
+            ;;
+        --config=*) config=${cli_args[$i]#--config=} ;;
+    esac
+done
+[[ -n "$config" && -f "$config" ]] || fail 'Pass --config with an existing local JSON file.'
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+toolkit_root=$(cd -- "$script_dir/../.." && pwd)
+if [[ -n "${ANYHAND_PYTHON:-}" ]]; then
+    python_bin=$ANYHAND_PYTHON
+elif [[ -n "${CONDA_PREFIX:-}" && -x "$CONDA_PREFIX/bin/python" ]]; then
+    python_bin="$CONDA_PREFIX/bin/python"
+elif [[ -n "${VIRTUAL_ENV:-}" && -x "$VIRTUAL_ENV/bin/python" ]]; then
+    python_bin="$VIRTUAL_ENV/bin/python"
+else
+    python_bin="$toolkit_root/.venv-transfer/bin/python"
+    if [[ ! -x "$python_bin" ]]; then
+        bootstrap_python=$(command -v python3 || command -v python || true)
+        [[ -n "$bootstrap_python" ]] || fail 'Install Python 3.10+ or activate a Conda environment.'
+        "$bootstrap_python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || fail 'Python 3.10+ is required.'
+        "$bootstrap_python" -m venv "$toolkit_root/.venv-transfer" || fail 'venv setup failed. Install python3-venv or use Conda.'
+    fi
+fi
+"$python_bin" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || fail 'Select a working Python 3.10+ interpreter.'
+printf 'Using Python: %s\n' "$python_bin"
+if ! "$python_bin" -c 'import anyhand_toolkit.transfer, requests, huggingface_hub, tqdm' 2>/dev/null; then
+    "$python_bin" -m pip install -e "$toolkit_root[transfer]"
+fi
+
+if [[ "$action" == discover || "$action" == fill || "$action" == run ]]; then
+    is_draft=$("$python_bin" -c 'import json, sys; print(int(json.load(open(sys.argv[1], encoding="utf-8")).get("version") == ":draft"))' "$config")
+    if [[ "$is_draft" == 1 && -z "${DATAVERSE_TOKEN:-}" ]]; then
+        [[ -t 0 ]] || fail 'Draft source needs DATAVERSE_TOKEN. Run interactively in tmux for a hidden prompt.'
+        set +x
+        IFS= read -r -s -p 'Dataverse API token (hidden; not preview-link token): ' DATAVERSE_TOKEN
+        printf '\n' >&2
+        [[ -n "$DATAVERSE_TOKEN" ]] || fail 'Dataverse API token cannot be empty.'
+        export DATAVERSE_TOKEN
+    fi
+fi
+if [[ "$action" == run || "$action" == publish-card ]]; then
+    if ! "$python_bin" -c 'from huggingface_hub import get_token; import sys; sys.exit(0 if get_token() else 1)'; then
+        [[ -t 0 ]] || fail 'Authenticate interactively with hf auth login, or supply HF_TOKEN locally.'
+        printf 'Authenticate with an HF token that can write to your dataset.\n'
+        "$python_bin" -m huggingface_hub.cli.hf auth login
+    fi
+fi
+
+# Credentials entered here belong to this invocation, not the caller's shell.
+# All CLI arguments and its exit code are preserved.
+exec "$python_bin" -u -m anyhand_toolkit.transfer "$@"
