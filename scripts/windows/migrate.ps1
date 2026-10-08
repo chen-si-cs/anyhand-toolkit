@@ -6,7 +6,8 @@ param(
     [string]$Config,
     [ValidateRange(0, 2147483647)]
     [int]$MaxBundles = 0,
-    [switch]$NoProgress
+    [switch]$NoProgress,
+    [string]$PythonExe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,9 +21,48 @@ $pythonPath = Join-Path $venvPath 'Scripts\python.exe'
 $hfPath = Join-Path $venvPath 'Scripts\hf.exe'
 $promptedDataverseToken = $false
 
+if ($env:CONDA_PREFIX -and -not $PythonExe) {
+    $condaPython = Join-Path $env:CONDA_PREFIX 'python.exe'
+    if (Test-Path -LiteralPath $condaPython) {
+        $pythonPath = $condaPython
+        $hfPath = Join-Path $env:CONDA_PREFIX 'Scripts\hf.exe'
+        & $pythonPath -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'
+        if ($LASTEXITCODE -ne 0) { throw 'The active Conda environment needs Python 3.10 or newer.' }
+        Write-Host "Using active Conda environment: $env:CONDA_PREFIX"
+    }
+}
+
 if (-not (Test-Path -LiteralPath $pythonPath)) {
-    & py -3.12 -m venv $venvPath
-    if ($LASTEXITCODE -ne 0) { throw 'Install Python 3.12 with the Windows Python launcher first.' }
+    $bootstrapPython = $null
+    $bootstrapArguments = @()
+    if ($PythonExe) {
+        $bootstrapPython = (Get-Command $PythonExe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    }
+    else {
+        # Prefer Python from the active environment, including Conda. The
+        # optional Windows launcher is only a fallback; Store aliases are not
+        # usable interpreters and can open an unrelated UI when invoked.
+        foreach ($candidateName in @('python.exe', 'python3.exe', 'py.exe')) {
+            $candidate = Get-Command $candidateName -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $candidate -or $candidate.Source -like '*\Microsoft\WindowsApps\*') { continue }
+            $candidateArguments = @()
+            if ($candidateName -eq 'py.exe') { $candidateArguments = @('-3') }
+            & $candidate.Source @candidateArguments -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'
+            if ($LASTEXITCODE -eq 0) {
+                $bootstrapPython = $candidate.Source
+                $bootstrapArguments = $candidateArguments
+                break
+            }
+        }
+    }
+    if (-not $bootstrapPython) {
+        throw 'Python 3.10+ is required. Activate a Python/Conda environment or pass -PythonExe C:\path\to\python.exe. Python 3.12 is recommended.'
+    }
+    & $bootstrapPython @bootstrapArguments -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'
+    if ($LASTEXITCODE -ne 0) { throw 'The selected Python must be version 3.10 or newer.' }
+    Write-Host "Creating transfer environment using $bootstrapPython"
+    & $bootstrapPython @bootstrapArguments -m venv $venvPath
+    if ($LASTEXITCODE -ne 0) { throw 'Could not create the transfer environment. Ensure the selected Python has the venv module.' }
 }
 & $pythonPath -c "import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(n) for n in ('anyhand_toolkit', 'requests', 'huggingface_hub', 'tqdm')) else 1)"
 if ($LASTEXITCODE -ne 0) {

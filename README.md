@@ -294,7 +294,7 @@ copy is deleted. The source Dataverse files are never changed.
 
 ### 1. Prepare the machine and the HF dataset
 
-Install 64-bit Python 3.12 with the Windows Python launcher and Git. Copy or
+Install Git and 64-bit Python 3.10+ (3.12 recommended), or activate a Conda environment with a supported Python. Copy or
 clone this toolkit repository onto the new machine. Ensure these transfer
 scripts have been pushed to the toolkit's GitHub repo before cloning it there:
 
@@ -352,7 +352,7 @@ beyond `quarantine_gib` are discarded locally; diagnostic reports remain.
 
 ### 3. Discover, review, and run
 
-The PowerShell wrapper installs an isolated environment on first use. If
+The PowerShell wrapper uses an activated Conda environment directly. Otherwise it creates an isolated environment on first use, preferring python on PATH and falling back to the optional Windows py launcher. Pass -PythonExe C:\path\to\python.exe to select a bootstrap interpreter explicitly. If
 PowerShell blocks local scripts, use this one-invocation execution-policy
 option; it does not change the machine's persistent policy:
 
