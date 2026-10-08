@@ -282,3 +282,183 @@ The final public release should include:
 - the dataset DOI
 - the dataset license
 - the official download locations
+
+## Migrate Harvard Dataverse bundles to Hugging Face on Windows 11
+
+The transfer runner downloads one outer bundle at a time, unpacks its inner
+standard TARs into an isolated staging area, fully validates every sample,
+and fills a bounded cache. It then uploads the valid shards **sequentially**.
+The default cache holds at most **200 unuploaded standard TARs** (also bounded
+by 150 GiB). After HF confirms a shard's size and SHA-256, that local cached
+copy is deleted. The source Dataverse files are never changed.
+
+### 1. Prepare the machine and the HF dataset
+
+Install 64-bit Python 3.12 with the Windows Python launcher and Git. Copy or
+clone this toolkit repository onto the new machine. Ensure these transfer
+scripts have been pushed to the toolkit's GitHub repo before cloning it there:
+
+```powershell
+git clone https://github.com/chen-si-cs/anyhand-toolkit.git
+cd anyhand-toolkit
+Copy-Item transfer.example.json transfer.local.json
+notepad transfer.local.json
+```
+
+In [Hugging Face's new-dataset page](https://huggingface.co/new-dataset), choose
+the account/organization and dataset name and select **Public**. The script
+uses an existing dataset; it does not create one or change its visibility.
+Ensure that the **owning account/organization** has enough storage for the
+approximately 2 TB release.
+
+Create an HF token in [access-token settings](https://huggingface.co/settings/tokens)
+with write permission for that dataset. `migrate.ps1` invokes `hf auth login`
+when needed. The token stays local; do not put it into the JSON configuration.
+
+For the current Dataverse source, the persistent ID is
+`doi:10.7910/DVN/VBYEK3` and the selected version is **draft**. Guest API access
+returns 401. Sign into Harvard Dataverse as the dataset owner/collaborator and
+get an API token from the account's API Token page. The wrapper prompts for
+it as hidden input. A preview-link token or browser session ID is **not** an API
+credential. Do not put those into configuration, Git, or the HF dataset card.
+
+### 2. Configure paths, cache size, and license
+
+In `transfer.local.json`, set:
+
+- `repo_id`: the actual `username/dataset-name` or `organization/dataset-name`.
+- `work_dir`: a dedicated directory on a disk with enough free space, e.g.
+  `D:/AnyHand-transfer`. Choose an existing drive on your machine.
+- `pool_size`: `200` for the requested cache; use `2` for an initial smoke run.
+- `expected_samples`: `1024` (an incomplete shard is quarantined).
+- `dataset_license`: `dataverse` to inherit the actual license URI returned by
+  the API. If it is unavailable, set the actual HF license identifier manually;
+  no dataset license is assumed from the toolkit's MIT license.
+- `paper_citation`: the final citation, when available.
+
+The example intentionally selects `version: ":draft"` and
+`allow_draft_source: true` for this source. Running `run` publishes the selected
+source files to your **public** HF dataset. After Dataverse publication, use a
+specific published version such as `"1.0"` and set `allow_draft_source` to false.
+
+At roughly 500 MB per shard, 200 shards occupy around 100 GB before overhead.
+Allow additional space for one outer bundle, an extraction candidate, a 10 GiB
+quarantine budget, HF upload cache, and free-space headroom. About **150 GB or
+more free space** is a reasonable starting estimate, rather than a guarantee;
+the actual source file sizes determine the requirement. The runner checks free
+space before downloading/extracting and stops safely if space is insufficient.
+`max_pool_gib` can trigger upload before reaching 200 files. Corrupt payloads
+beyond `quarantine_gib` are discarded locally; diagnostic reports remain.
+
+### 3. Discover, review, and run
+
+The PowerShell wrapper installs an isolated environment on first use. If
+PowerShell blocks local scripts, use this one-invocation execution-policy
+option; it does not change the machine's persistent policy:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate.ps1 -Action discover -Config .\transfer.local.json
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate.ps1 -Action prepare-card -Config .\transfer.local.json
+```
+
+`discover` pins the bundle IDs, byte sizes, checksums, and version in
+`<work_dir>/catalogue.json`. Inspect that file to confirm the selected source
+list. Finish adding files to Dataverse before discovery; the catalogue is not
+silently refreshed during a transfer. An existing state directory cannot be
+reused with a different catalogue, target dataset, or sample-count policy.
+
+`prepare-card` writes **local previews** under `<work_dir>/hf_docs/`:
+
+- `README.md`: HF dataset card with the source DOI/version, license, format,
+  reader instructions, current release status, uses, and limitations.
+- `manifests/shards.jsonl`: verified uploaded shard paths, SHA-256, sample counts,
+  and original bundle/member provenance.
+- `transfer_summary.json`: counts and the final remote audit commit, when done.
+
+Review the card, then run the transfer:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate.ps1 -Action run -Config .\transfer.local.json
+```
+
+This publishes those metadata files automatically, keeps them updated after
+upload batches, and performs a final remote SHA-256 audit. It never uploads the
+local SQLite database, tokens, staging files, or private quarantine reports.
+No train/test split is guessed from filenames. The original pickle labels are
+preserved, so automatic HF dataset preview is disabled in the card.
+
+You can prepare the local pool **without uploading anything**:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate.ps1 -Action fill -Config .\transfer.local.json
+```
+
+For the first end-to-end test, use `pool_size: 2`, discover, prepare the card,
+and fill two shards. Inspect the reports, then run the upload. You may stop with
+Ctrl+C and change `pool_size` back to 200 without changing the pinned source.
+
+### 4. Resume and handle problematic archives
+
+Rerun the same `run` command after interruption. Dataverse downloads resume
+through `.part` files, SQLite preserves validation/upload state, and matching
+existing HF files are recognized rather than uploaded twice. Different remote
+content at the same path is not overwritten. Upload or authentication failures
+stop the pipeline while retaining the ready cache. They are not treated as
+corrupt dataset files.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate.ps1 -Action status -Config .\transfer.local.json
+```
+
+Each unpack/validation operation runs in its own child process. On Windows,
+a Job Object limits worker memory (default 2 GiB); a timeout (default 300 s),
+member-size limits, fixed output filenames, and strict TAR checks contain
+failures. This is process/resource isolation, not an OS security sandbox for
+hostile code. Use only your official dataset files. Credential environment
+variables are stripped from workers.
+
+Checks cover the Dataverse outer-file checksum, TAR headers and end markers,
+exactly 1,024 unique samples, matching RGB/depth/label names, full image decoding,
+PNG CRCs, uint16 depth and dimensions, label shapes/finite labelled coordinates,
+and masks when present. Set `require_mask: true` if masks are mandatory for your
+release. A corrupt inner shard is quarantined and other shards continue. A
+corrupt outer index quarantines that whole bundle and later bundles continue.
+
+Failures produce local JSON reports in `<work_dir>/reports/` and, within the
+byte budget, retain the bad bytes in `<work_dir>/quarantine/`. If any items were
+quarantined, `run` exits with code **2** and the HF card marks the mirror partial.
+A complete mirror is declared only after the final remote audit succeeds and
+there are no quarantined items. Network/setup failures exit with code 1.
+
+After fixing a worker/configuration problem, requeue failures explicitly:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate.ps1 -Action retry-quarantine -Config .\transfer.local.json
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate.ps1 -Action run -Config .\transfer.local.json
+```
+
+This retains already uploaded/validated records. Genuinely broken source data
+must be fixed in Dataverse and transferred from a new pinned catalogue/work
+directory; retrying unchanged corrupt bytes cannot repair them.
+
+### Python/CLI equivalent
+
+```powershell
+py -3.12 -m venv .venv-transfer
+.\.venv-transfer\Scripts\python.exe -m pip install -e ".[transfer]"
+.\.venv-transfer\Scripts\hf.exe auth login
+# For a draft, also set DATAVERSE_TOKEN locally (the wrapper prompts securely).
+.\.venv-transfer\Scripts\anyhand-transfer.exe discover --config transfer.local.json
+.\.venv-transfer\Scripts\anyhand-transfer.exe prepare-card --config transfer.local.json
+.\.venv-transfer\Scripts\anyhand-transfer.exe run --config transfer.local.json
+```
+
+To check a single standard shard in the same isolated worker:
+
+```powershell
+.\.venv-transfer\Scripts\anyhand-transfer.exe check-shard D:\data\000000.tar --expected-samples 1024
+```
+
+Run only one uploader per work directory/target repository. Keep `state.sqlite3`,
+`catalogue.json`, and reports after completion; they are small provenance and
+resume records. Files on Dataverse and confirmed files on HF are not deleted.
