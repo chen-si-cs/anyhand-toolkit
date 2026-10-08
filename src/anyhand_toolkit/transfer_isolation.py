@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 
 class WorkerFailure(RuntimeError):
@@ -67,13 +68,29 @@ class WindowsJob:
             self.handle = None
 
 
-def run_worker(request, scratch, *, timeout=300, memory_mib=2048):
+def run_worker(request, scratch, *, timeout=300, memory_mib=2048, progress=None):
     scratch = Path(scratch)
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="worker-", dir=scratch) as directory:
         root = Path(directory)
         request_path, reply_path, gate = root / "request.json", root / "reply.json", root / "go"
-        request_path.write_text(json.dumps(request), encoding="utf-8")
+        progress_path = root / "progress.json"
+        request_path.write_text(json.dumps({**request, "progress_path": str(progress_path)}), encoding="utf-8")
+        seen = {}
+
+        def read_progress():
+            if progress is None or not progress_path.exists():
+                return
+            try:
+                if progress_path.stat().st_size > 8192:
+                    raise WorkerFailure("Worker progress exceeded size limit")
+                values = json.loads(progress_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return  # A progress snapshot is advisory, never the validation reply.
+            for phase, value in values.items():
+                if seen.get(phase) != value:
+                    progress(phase, *value)
+                    seen[phase] = value
         # Do not give network credentials to archive workers.
         env = {k: v for k, v in os.environ.items()
                if k.upper() not in {"HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "DATAVERSE_TOKEN"}}
@@ -87,10 +104,18 @@ def run_worker(request, scratch, *, timeout=300, memory_mib=2048):
             try:
                 job = WindowsJob(process, memory_mib)
                 gate.touch()
-                try:
-                    process.wait(timeout=timeout)
-                except subprocess.TimeoutExpired as exc:
-                    raise WorkerFailure(f"Archive worker timed out after {timeout} seconds") from exc
+                deadline = time.monotonic() + timeout
+                while True:
+                    read_progress()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise WorkerFailure(f"Archive worker timed out after {timeout} seconds")
+                    try:
+                        process.wait(timeout=min(.1, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                read_progress()
                 if not reply_path.exists():
                     raise WorkerFailure(f"Archive worker exited without a report (exit {process.returncode})")
                 if reply_path.stat().st_size > 8 * 1024 * 1024:

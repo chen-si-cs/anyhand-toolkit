@@ -46,8 +46,9 @@ class State:
         with self.db:
             self.db.execute("INSERT INTO events (type, details) VALUES (?, ?)", (kind, json.dumps(details)))
 
-    def next_bundle(self):
-        return self.db.execute("SELECT * FROM bundles WHERE status='pending' ORDER BY id LIMIT 1").fetchone()
+    def next_bundle(self, max_id=None):
+        return self.db.execute("SELECT * FROM bundles WHERE status='pending' AND (? IS NULL OR id<=?) ORDER BY id LIMIT 1",
+                               (max_id, max_id)).fetchone()
 
     def bundle(self, identifier):
         row = self.db.execute("SELECT * FROM bundles WHERE id=?", (identifier,)).fetchone()
@@ -62,10 +63,11 @@ class State:
                   (identifier, member["name"], ordinal, member["offset"], member["size_bytes"], remote))
             self.db.execute("UPDATE bundles SET indexed=1,status='indexed' WHERE id=?", (identifier,))
 
-    def next_shard(self):
+    def next_shard(self, max_id=None):
         return self.db.execute("""SELECT shards.* FROM shards JOIN bundles ON bundles.id=shards.bundle_id
           WHERE shards.status='pending' AND bundles.status!='quarantined'
-          ORDER BY bundle_id,ordinal LIMIT 1""").fetchone()
+          AND (? IS NULL OR bundle_id<=?)
+          ORDER BY bundle_id,ordinal LIMIT 1""", (max_id, max_id)).fetchone()
 
     def rows(self, status):
         return self.db.execute("SELECT * FROM shards WHERE status=? ORDER BY bundle_id,ordinal", (status,)).fetchall()

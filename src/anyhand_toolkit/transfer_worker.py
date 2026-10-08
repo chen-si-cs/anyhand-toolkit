@@ -11,6 +11,7 @@ from pathlib import Path
 import tarfile
 import time
 import warnings
+from .transfer_progress import WorkerProgress
 
 
 def check_tar_end(path, members):
@@ -26,7 +27,7 @@ def check_tar_end(path, members):
                 raise ValueError("Nonzero bytes after the last TAR member")
 
 
-def index_bundle(request):
+def index_bundle(request, progress=None):
     from .manifest import safe_relative_path
     path = Path(request["archive"])
     results, names, members = [], set(), []
@@ -36,6 +37,8 @@ def index_bundle(request):
             if len(members) >= request.get("max_members", 10000):
                 raise ValueError("Outer archive exceeds member limit")
             members.append(member)
+            if progress:
+                progress("Index bundle", member.offset_data, path.stat().st_size)
             safe_relative_path(member.name.rstrip("/"))
             if member.isdir():
                 continue
@@ -51,10 +54,12 @@ def index_bundle(request):
     check_tar_end(path, members)
     if not results:
         raise ValueError("Outer bundle contains no standard TAR shards")
+    if progress:
+        progress("Index bundle", path.stat().st_size, path.stat().st_size)
     return {"members": results}
 
 
-def validate_shard(path, expected_samples=1024, require_mask=False):
+def validate_shard(path, expected_samples=1024, require_mask=False, progress=None):
     import numpy as np
     from PIL import Image, ImageFile
     from .io import Shard, _read_member
@@ -62,6 +67,8 @@ def validate_shard(path, expected_samples=1024, require_mask=False):
     Image.MAX_IMAGE_PIXELS = 4096 * 4096
     warnings.simplefilter("error", Image.DecompressionBombWarning)
     count = 0
+    if progress:
+        progress("Validate samples", 0, expected_samples, "sample")
     with Shard(path) as shard:
         if len(shard) != expected_samples:
             raise ValueError(f"Expected {expected_samples} samples; found {len(shard)}")
@@ -93,17 +100,27 @@ def validate_shard(path, expected_samples=1024, require_mask=False):
                     if not np.isfinite(points[valid, :dims]).all():
                         raise ValueError(f"{key}: nonfinite labelled {name}")
             count += 1
+            if progress:
+                progress("Validate samples", count, expected_samples, "sample")
         check_tar_end(path, shard._tar.getmembers())
     digest = hashlib.sha256()
+    done, size = 0, Path(path).stat().st_size
+    if progress:
+        progress("Shard SHA-256", 0, size)
     with open(path, "rb") as stream:
         for chunk in iter(lambda: stream.read(4 * 1024 * 1024), b""):
             digest.update(chunk)
+            done += len(chunk)
+            if progress:
+                progress("Shard SHA-256", done, size)
     return dict(samples=count, size_bytes=Path(path).stat().st_size, sha256=digest.hexdigest())
 
 
-def extract_and_validate(request):
+def extract_and_validate(request, progress=None):
     output = Path(request["output"])
     remaining = request["size_bytes"]
+    if progress:
+        progress("Extract shard", 0, remaining)
     if not 0 < remaining <= request["max_shard_bytes"]:
         raise ValueError("Inner shard exceeds extraction limit")
     # Names from the archive are never used as local paths. Copy only the
@@ -116,7 +133,9 @@ def extract_and_validate(request):
                 raise ValueError("Truncated inner TAR payload")
             target.write(chunk)
             remaining -= len(chunk)
-    return validate_shard(output, request["expected_samples"], request.get("require_mask", False))
+            if progress:
+                progress("Extract shard", request["size_bytes"] - remaining, request["size_bytes"])
+    return validate_shard(output, request["expected_samples"], request.get("require_mask", False), progress)
 
 
 def main():
@@ -133,16 +152,17 @@ def main():
         time.sleep(.05)
     try:
         request = json.loads(Path(args.request).read_text(encoding="utf-8"))
+        progress = WorkerProgress(request.get("progress_path"))
         if request["action"] == "index":
-            result = index_bundle(request)
+            result = index_bundle(request, progress)
         elif request["action"] == "health":
             import numpy
             from PIL import Image
             result = {"numpy": numpy.__version__, "pillow": Image.__version__}
         elif request["action"] == "extract":
-            result = extract_and_validate(request)
+            result = extract_and_validate(request, progress)
         elif request["action"] == "validate":
-            result = validate_shard(request["path"], request["expected_samples"], request.get("require_mask", False))
+            result = validate_shard(request["path"], request["expected_samples"], request.get("require_mask", False), progress)
         else:
             raise ValueError("Unknown worker action")
         reply = dict(ok=True, result=result)

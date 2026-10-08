@@ -105,24 +105,32 @@ def validate_catalogue(value):
     return value
 
 
-def verify_bundle(path, record):
+def verify_bundle(path, record, progress=None):
     if Path(path).stat().st_size != record["size_bytes"]:
         raise DownloadIntegrityError("Outer bundle size mismatch")
     digest = hashlib.new(record["checksum_type"])
+    done = 0
+    if progress:
+        progress(0, record["size_bytes"])
     with open(path, "rb") as stream:
         for chunk in iter(lambda: stream.read(4 * 1024 * 1024), b""):
             digest.update(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, record["size_bytes"])
     if digest.hexdigest() != record["checksum"]:
         raise DownloadIntegrityError("Outer bundle checksum mismatch")
 
 
-def download_bundle(record, destination, *, progress=None):
+def download_bundle(record, destination, *, progress=None, verify_progress=None):
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_name(destination.name + ".part")
     sidecar = destination.with_name(destination.name + ".part.json")
     if destination.exists():
-        verify_bundle(destination, record)
+        if progress:
+            progress(record["size_bytes"], record["size_bytes"])
+        verify_bundle(destination, record, verify_progress)
         return destination
     if any(p.is_symlink() for p in (destination, partial, sidecar)):
         raise ValueError("Download paths must not be symlinks")
@@ -151,7 +159,8 @@ def download_bundle(record, destination, *, progress=None):
             if "text/html" in response.headers.get("Content-Type", "").lower():
                 raise RuntimeError("Dataverse returned an HTML page instead of a TAR")
             atomic_json(sidecar, dict(checksum=record["checksum"], etag=response.headers.get("ETag")))
-            since_report = 0
+            if progress:
+                progress(offset, record["size_bytes"])
             with partial.open(mode) as stream:
                 for chunk in response.iter_content(chunk_size=4 * 1024 * 1024):
                     if not chunk:
@@ -160,13 +169,13 @@ def download_bundle(record, destination, *, progress=None):
                     if offset > record["size_bytes"]:
                         raise DownloadIntegrityError("Download exceeded the source size")
                     stream.write(chunk)
-                    since_report += len(chunk)
-                    if progress and since_report >= 256 * 1024 * 1024:
+                    if progress:
                         progress(offset, record["size_bytes"])
-                        since_report = 0
                 stream.flush()
                 os.fsync(stream.fileno())
-    verify_bundle(partial, record)
+    if progress:
+        progress(offset, record["size_bytes"])
+    verify_bundle(partial, record, verify_progress)
     os.replace(partial, destination)
     sidecar.unlink(missing_ok=True)
     return destination

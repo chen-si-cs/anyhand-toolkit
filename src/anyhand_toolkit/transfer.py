@@ -15,6 +15,7 @@ from .transfer_isolation import run_worker, WorkerFailure
 from .transfer_source import (atomic_json, discover, validate_catalogue, download_bundle,
                               DownloadIntegrityError)
 from .transfer_state import State
+from .transfer_progress import StageBars, tqdm
 
 
 DEFAULTS = dict(dataverse_url="https://dataverse.harvard.edu", version=":latest-published",
@@ -26,7 +27,7 @@ GIB = 1024 ** 3
 
 
 def log(message):
-    print(time.strftime("[%Y-%m-%d %H:%M:%S] ") + message, flush=True)
+    tqdm.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + message)
 
 
 def load_config(path):
@@ -88,9 +89,17 @@ def exclusive_run(root):
 
 
 class Runner:
-    def __init__(self, config, catalogue, *, api=None, worker=run_worker, downloader=download_bundle):
+    def __init__(self, config, catalogue, *, api=None, worker=run_worker, downloader=download_bundle,
+                 max_bundles=None, progress=True):
         self.config = config
         self.catalogue = validate_catalogue(catalogue)
+        if max_bundles is not None and (not isinstance(max_bundles, int) or max_bundles < 1):
+            raise ValueError("max_bundles must be a positive integer")
+        self.selected_ids = sorted(row["id"] for row in catalogue["bundles"])
+        if max_bundles is not None:
+            self.selected_ids = self.selected_ids[:max_bundles]
+        self.max_id = self.selected_ids[-1] if max_bundles is not None else None
+        self.progress = StageBars(enabled=progress)
         if config.get("persistent_id", catalogue["persistent_id"]) != catalogue["persistent_id"]:
             raise ValueError("Configuration DOI differs from the pinned catalogue; use a new work directory")
         if config["dataverse_url"].rstrip("/") != catalogue["base_url"].rstrip("/"):
@@ -114,6 +123,7 @@ class Runner:
         self._verified_bundles = {}
 
     def close(self):
+        self.progress.close()
         self.state.close()
 
     def free_space(self, additional=0):
@@ -121,8 +131,12 @@ class Runner:
             raise RuntimeError("Insufficient disk space; cache retained. Free space or reduce pool_size/max_pool_gib")
 
     def worker_call(self, request):
+        phases = {"index": ["Index bundle"], "extract": ["Extract shard", "Validate samples", "Shard SHA-256"],
+                  "validate": ["Validate samples", "Shard SHA-256"]}
+        self.progress.begin(phases.get(request["action"], []))
+        options = {"progress": self.progress.worker_event} if self.worker is run_worker else {}
         return self.worker(request, self.root / "workers", timeout=self.config["worker_timeout"],
-                           memory_mib=self.config["worker_memory_mib"])
+                           memory_mib=self.config["worker_memory_mib"], **options)
 
     def quarantine(self, path, context, error):
         identifier = uuid.uuid4().hex
@@ -155,8 +169,10 @@ class Runner:
         for attempt in range(self.config["network_retries"]):
             try:
                 log(f"SOURCE dv-{identifier}: {record['filename']}")
+                options = {"verify_progress": lambda done, total:
+                           self.progress.update("Source checksum", done, total)} if self.downloader is download_bundle else {}
                 downloaded = self.downloader(record, path, progress=lambda done, total:
-                                              log(f"Download dv-{identifier}: {done / GIB:.2f}/{total / GIB:.2f} GiB"))
+                                              self.progress.update("Download bundle", done, total), **options)
                 stat = Path(downloaded).stat()
                 self._verified_bundles[identifier] = (stat.st_size, stat.st_mtime_ns)
                 return downloaded
@@ -177,7 +193,7 @@ class Runner:
                 time.sleep(min(2 ** attempt, 30))
 
     def index_next_bundle(self):
-        row = self.state.next_bundle()
+        row = self.state.next_bundle(self.max_id)
         if row is None:
             return False
         path = self.ensure_bundle(row["id"])
@@ -187,6 +203,7 @@ class Runner:
             result = self.worker_call(dict(action="index", archive=str(path),
                                            max_shard_bytes=int(self.config["max_shard_gib"] * GIB)))
             self.state.register_index(row["id"], result["members"])
+            self.progress.update("Inner shards", 0, len(result["members"]), "shard")
             log(f"Indexed dv-{row['id']}: {len(result['members'])} inner shards")
         except Exception as exc:
             self.quarantine(path, dict(bundle_id=row["id"], stage="outer-index"), exc)
@@ -225,6 +242,14 @@ class Runner:
             self.state.update_shard(row, status="quarantined", error=str(exc))
         if self.state.finish_bundle(row["bundle_id"]):
             remove_managed(self.root, path)
+        members = self.state.db.execute("SELECT COUNT(*), SUM(status!='pending') FROM shards WHERE bundle_id=?",
+                                        (row["bundle_id"],)).fetchone()
+        self.progress.update("Inner shards", members[1], members[0], "shard")
+
+    def bundle_progress(self):
+        done = self.state.db.execute("SELECT COUNT(*) FROM bundles WHERE status IN ('done','quarantined') AND (? IS NULL OR id<=?)",
+                                     (self.max_id, self.max_id)).fetchone()[0]
+        self.progress.update("Bundles processed", done, len(self.selected_ids), "bundle")
 
     def cleanup_orphans(self):
         known = {str(managed_path(self.root, self.root / row["local_path"]))
@@ -255,7 +280,9 @@ class Runner:
 
     def drain(self):
         from .transfer_hf import upload_one
-        for row in self.state.rows("ready"):
+        rows = [row for row in self.state.rows("ready") if self.max_id is None or row["bundle_id"] <= self.max_id]
+        self.progress.update("HF uploads confirmed", 0, len(rows), "shard")
+        for number, row in enumerate(rows, 1):
             path = managed_path(self.root, self.root / row["local_path"])
             log(f"UPLOAD {row['remote_path']} ({row['size_bytes'] / GIB:.2f} GiB)")
             # Failures stop the transfer and leave ready cache entries intact.
@@ -264,9 +291,14 @@ class Runner:
             self.state.event("uploaded", dict(path=row["remote_path"], sha256=row["sha256"], commit_oid=oid))
             remove_managed(self.root, path)
             log(f"CONFIRMED {row['remote_path']}; released local cache bytes")
+            self.progress.update("HF uploads confirmed", number, len(rows), "shard")
         self.docs(publish=True)
 
     def execute(self, *, fill_only=False):
+        self.bundle_progress()
+        if self.max_id is not None:
+            first = self.state.bundle(self.selected_ids[0])
+            log(f"Limited run: first {len(self.selected_ids)} bundle(s), starting with dv-{first['id']}: {first['filename']}")
         self.worker_call(dict(action="health"))
         self.cleanup_orphans()
         if not fill_only:
@@ -276,8 +308,9 @@ class Runner:
             # Publish the real license/card before any data is uploaded.
             self.docs(publish=True)
         while True:
+            self.bundle_progress()
             count, size = self.state.pool()
-            row = self.state.next_shard()
+            row = self.state.next_shard(self.max_id)
             byte_cap = size >= self.config["max_pool_gib"] * GIB or (
                 row is not None and count > 0 and size + row["size_bytes"] > self.config["max_pool_gib"] * GIB)
             if count >= self.config["pool_size"] or byte_cap:
@@ -285,6 +318,8 @@ class Runner:
                     log("Local validated pool is full; run 'run' to upload/refill it")
                     return 0
                 self.drain()
+                if self.state.pool() == (count, size):
+                    raise RuntimeError("Cache is full of shards outside this limited run; run without --max-bundles to drain it")
                 continue
             if row is not None:
                 self.extract_next(row)
@@ -297,6 +332,7 @@ class Runner:
                     self.docs(publish=True)
                     log(f"Final remote SHA-256 audit passed at HF commit {head}")
                 summary = self.state.summary()
+                summary["selected_bundle_ids"] = self.selected_ids
                 atomic_json(self.root / "reports" / "summary.json", summary)
                 log(json.dumps(summary))
                 return 2 if summary["shards"].get("quarantined") or summary["bundles"].get("quarantined") else 0
@@ -308,18 +344,28 @@ def cli_main(argv=None):
     for name in ("discover", "fill", "run", "status", "prepare-card", "publish-card", "retry-quarantine"):
         command = sub.add_parser(name)
         command.add_argument("--config", required=True)
+        if name in {"fill", "run"}:
+            command.add_argument("--max-bundles", type=int,
+                                 help="Process only the first N bundles by Dataverse file ID; preserve the full catalogue")
+            command.add_argument("--no-progress", action="store_true", help="Disable terminal progress bars")
     check = sub.add_parser("check-shard")
     check.add_argument("path")
     check.add_argument("--expected-samples", type=int, default=1024)
     check.add_argument("--timeout", type=int, default=300)
+    check.add_argument("--no-progress", action="store_true")
     args = parser.parse_args(argv)
     runner = None
     try:
         if args.action == "check-shard":
             import tempfile
-            with tempfile.TemporaryDirectory(prefix="anyhand-check-") as scratch:
-                result = run_worker(dict(action="validate", path=str(Path(args.path).resolve()),
-                                         expected_samples=args.expected_samples), scratch, timeout=args.timeout)
+            bars = StageBars(enabled=not args.no_progress)
+            try:
+                with tempfile.TemporaryDirectory(prefix="anyhand-check-") as scratch:
+                    result = run_worker(dict(action="validate", path=str(Path(args.path).resolve()),
+                                             expected_samples=args.expected_samples), scratch, timeout=args.timeout,
+                                        progress=bars.worker_event)
+            finally:
+                bars.close()
             print(json.dumps(result, indent=2))
             return 0
         config = load_config(args.config)
@@ -343,11 +389,17 @@ def cli_main(argv=None):
                 os.environ.setdefault("HF_XET_CHUNK_CACHE_SIZE_BYTES", "0")
                 os.environ.setdefault("HF_XET_SHARD_CACHE_SIZE_LIMIT", str(4 * GIB))
                 from huggingface_hub import HfApi, get_token
+                from huggingface_hub.utils import enable_progress_bars, disable_progress_bars
+                if getattr(args, "no_progress", False):
+                    disable_progress_bars()
+                else:
+                    enable_progress_bars()
                 token = get_token()
                 if not token:
                     raise ValueError("Authenticate with 'hf auth login' or set HF_TOKEN locally")
                 api = HfApi(token=token)
-            runner = Runner(config, catalogue, api=api)
+            runner = Runner(config, catalogue, api=api, max_bundles=getattr(args, "max_bundles", None),
+                            progress=not getattr(args, "no_progress", False))
             if args.action == "status":
                 print(json.dumps(runner.state.summary(), indent=2))
                 return 0

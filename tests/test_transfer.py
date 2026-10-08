@@ -275,3 +275,71 @@ def test_license_comes_from_source_or_fails(tmp_path):
     assert resolve_card_config(cfg, {"source_license": {"uri": "https://creativecommons.org/licenses/by/4.0/"}})["dataset_license"] == "cc-by-4.0"
     with pytest.raises(ValueError, match="license URI"):
         resolve_card_config(cfg, {"source_license": None})
+
+
+@pytest.mark.parametrize("fill_first", [False, True])
+def test_first_bundle_limit_preserves_catalogue_and_unlimited_resume(tmp_path, sample, fill_first):
+    standard, bundle = bundle_fixture(tmp_path, sample, count=3)
+    cat = catalogue(bundle)
+    second = {**cat["bundles"][0], "id": 456,
+              "url": "https://dataverse.harvard.edu/api/v1/access/datafile/456"}
+    # Deliberately unsorted: first is defined by ID, not input order.
+    cat["bundles"].insert(0, second)
+    downloads = []
+    def downloader(record, destination, progress=None):
+        downloads.append(record["id"])
+        return local_downloader(bundle)(record, destination, progress)
+    cfg, hf = config(tmp_path / "work", pool=200), FakeHF()
+    runner = Runner(cfg, cat, api=hf, downloader=downloader, max_bundles=1, progress=False)
+    try:
+        assert runner.execute(fill_only=fill_first) == 0
+        assert downloads == [123]
+        assert runner.state.next_bundle()["id"] == 456
+        assert len(runner.catalogue["bundles"]) == 2
+        assert not runner.state.summary()["complete"]
+        if fill_first:
+            assert runner.state.pool()[0] == 3
+            assert hf.uploads == []
+            assert runner.execute() == 0
+        assert len(hf.uploads) == 3
+        assert all(path.startswith("data/dv-123/") for path in hf.uploads)
+        assert "Complete transfer" not in (runner.root / "hf_docs/README.md").read_text()
+        # Repeating the limited command never moves on to the second bundle.
+        assert runner.execute() == 0
+        assert len(hf.uploads) == 3
+    finally:
+        runner.close()
+    resumed = Runner(cfg, cat, api=hf, downloader=downloader, progress=False)
+    try:
+        assert resumed.execute() == 0
+        assert resumed.state.summary()["complete"]
+        assert len(hf.uploads) == len(set(hf.uploads)) == 6
+        assert downloads == [123, 456]
+    finally:
+        resumed.close()
+
+
+def test_isolated_worker_reports_extraction_samples_and_hash_progress(tmp_path, sample):
+    standard, bundle = bundle_fixture(tmp_path, sample, count=1)
+    member = index_bundle(dict(archive=str(bundle), max_shard_bytes=1024 ** 3))["members"][0]
+    events = []
+    result = run_worker(dict(action="extract", archive=str(bundle), output=str(tmp_path / "candidate.tar"),
+                             offset=member["offset"], size_bytes=member["size_bytes"],
+                             max_shard_bytes=1024 ** 3, expected_samples=2), tmp_path / "workers",
+                        progress=lambda *event: events.append(event))
+    assert result["samples"] == 2
+    for phase in ("Extract shard", "Validate samples", "Shard SHA-256"):
+        values = [event for event in events if event[0] == phase]
+        assert values and values[-1][1] == values[-1][2]
+    assert not list((tmp_path / "workers").iterdir())
+
+
+def test_progress_snapshot_write_failure_never_fails_archive_work(tmp_path, monkeypatch):
+    from anyhand_toolkit.transfer_progress import WorkerProgress
+    reporter = WorkerProgress(tmp_path / "progress.json")
+    def locked(*args):
+        raise PermissionError("Windows reader temporarily holds the snapshot")
+    monkeypatch.setattr("anyhand_toolkit.transfer_progress.os.replace", locked)
+    reporter("Validate samples", 1, 2, "sample")
+    reporter("Validate samples", 2, 2, "sample")
+    assert reporter.values["Validate samples"] == [2, 2, "sample"]

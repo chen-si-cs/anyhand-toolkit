@@ -329,7 +329,7 @@ In `transfer.local.json`, set:
 - `repo_id`: the actual `username/dataset-name` or `organization/dataset-name`.
 - `work_dir`: a dedicated directory on a disk with enough free space, e.g.
   `D:/AnyHand-transfer`. Choose an existing drive on your machine.
-- `pool_size`: `200` for the requested cache; use `2` for an initial smoke run.
+- `pool_size`: `200` for the requested cache. Use `-MaxBundles 1` to test one outer TAR.
 - `expected_samples`: `1024` (an incomplete shard is quarantined).
 - `dataset_license`: `dataverse` to inherit the actual license URI returned by
   the API. If it is unavailable, set the actual HF license identifier manually;
@@ -393,9 +393,34 @@ You can prepare the local pool **without uploading anything**:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate.ps1 -Action fill -Config .\transfer.local.json
 ```
 
-For the first end-to-end test, use `pool_size: 2`, discover, prepare the card,
-and fill two shards. Inspect the reports, then run the upload. You may stop with
-Ctrl+C and change `pool_size` back to 200 without changing the pinned source.
+### Test the first big TAR
+
+After discovery and configuration, process only the **first outer TAR**:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate.ps1 -Action run -Config .\transfer.local.json -MaxBundles 1
+```
+
+This downloads one big TAR, extracts and validates all its inner standard TARs
+(normally ten), then uploads the valid ones to the configured public HF dataset.
+Leave `pool_size` at 200. To keep the validated TARs locally for inspection,
+use `-Action fill -MaxBundles 1` instead; `fill` stops early if the cache limit is
+reached. Afterwards, the limited `run` uploads the prepared shards.
+
+“First” means the lowest Dataverse file ID in the pinned catalogue, not the
+alphabetically first filename. The source ID/name is printed before download.
+The limit also applies when resuming: it always selects the same first bundle.
+It never downloads or uploads later bundles. Remove `-MaxBundles 1` to continue
+the full release using the same work directory and checkpoints. The HF card
+continues to show a partial release while later bundles remain pending.
+
+Separate live progress bars show bundles processed, download bytes, source
+checksum bytes, indexing, inner shards handled, extraction bytes, validation
+samples (up to 1,024), shard SHA-256 bytes, and confirmed HF uploads. Hugging
+Face also displays its native upload progress. Archive operations run in child
+processes; uploads stay sequential. Stage bars reset for each file. Use an
+interactive terminal for multiple lines; redirected output suppresses the
+toolkit bars. Add `-NoProgress` to disable bars for `fill` or `run`.
 
 ### 4. Resume and handle problematic archives
 
