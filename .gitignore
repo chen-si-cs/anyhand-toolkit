@@ -19,3 +19,5 @@ transfer.local.json
 transfer-work/
 
 transfer.test.local.json
+
+transfer.test.linux.local.json

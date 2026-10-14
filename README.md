@@ -674,3 +674,36 @@ existing card and adds a test inventory section. Publication refuses an outdated
 plan if the source inventory or remote repository changed after preparation.
 Use `-Action status` to inspect checkpoints, or `-Action retry-quarantine` to
 requeue failed sources/shards before rerunning `-Action run`.
+
+### Test-set transfer on Linux / Bash
+
+From the toolkit root, use an activated Conda/venv environment or let the
+launcher create `.venv-transfer`:
+
+```bash
+bash scripts/linux/migrate-test.sh discover
+bash scripts/linux/migrate-test.sh run --max-bundles 1
+bash scripts/linux/migrate-test.sh run
+```
+
+The launcher creates `transfer.test.linux.local.json` from the Linux example on
+first use, with temporary data and checkpoints under `transfer-work/test/`.
+Existing local settings are preserved. Use `--config /path/to/profile.json` to
+select another Linux profile, or edit `work_dir` to use a larger local disk.
+The same immediate-upload, payload-cleanup, validation, and README-separation
+behavior applies as in the Windows test runner.
+
+For an SSH connection, run inside `tmux` so the transfer survives disconnection.
+Dataverse credentials are requested with a hidden prompt, and HF login is reused
+or prompted locally. `ANYHAND_PYTHON` can select a specific interpreter.
+
+After transfer, prepare the README, review
+`transfer-work/test/hf_docs/README-test-update.md`, and publish separately:
+
+```bash
+bash scripts/linux/migrate-test.sh prepare-readme
+bash scripts/linux/migrate-test.sh publish-readme
+```
+
+Use `status` to inspect checkpoints or `retry-quarantine` to requeue failed
+items. Progress bars are enabled; add `--no-progress` to `run` to disable them.

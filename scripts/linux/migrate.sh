@@ -2,7 +2,29 @@
 # Use Bash explicitly: bash scripts/linux/migrate.sh run --config transfer.local.json
 set -euo pipefail
 
+test_set=false
+transfer_module=anyhand_toolkit.transfer
+if [[ "${1:-}" == --test-set ]]; then
+    test_set=true
+    transfer_module=anyhand_toolkit.test_transfer
+    shift
+fi
+
 usage() {
+    if [[ "$test_set" == true ]]; then
+        cat <<'USAGE'
+Usage: bash scripts/linux/migrate-test.sh ACTION [--config PATH] [OPTIONS]
+
+Actions: discover, run, status, retry-quarantine, prepare-readme, publish-readme
+For run: --max-bundles 1 tests the first source TAR; --no-progress disables bars.
+Without --config, creates/uses transfer.test.linux.local.json from the Linux example.
+Uses active Conda/venv, or creates .venv-transfer with Python 3.10+.
+ANYHAND_PYTHON can select an interpreter explicitly.
+Draft Dataverse credentials and HF authentication are prompted locally.
+Temporary payloads are removed; README changes use separate explicit actions.
+USAGE
+        return
+    fi
     cat <<'USAGE'
 Usage: bash scripts/linux/migrate.sh ACTION --config PATH [OPTIONS]
 
@@ -23,10 +45,17 @@ for arg in "$@"; do
     if [[ "$arg" == '-h' || "$arg" == '--help' ]]; then usage; exit 0; fi
 done
 action=$1
-case "$action" in
-    discover|prepare-card|fill|run|status|publish-card|retry-quarantine|repair-layout|reset-smoke) ;;
-    *) usage; exit 2 ;;
-esac
+if [[ "$test_set" == true ]]; then
+    case "$action" in
+        discover|run|status|retry-quarantine|prepare-readme|publish-readme) ;;
+        *) usage; exit 2 ;;
+    esac
+else
+    case "$action" in
+        discover|prepare-card|fill|run|status|publish-card|retry-quarantine|repair-layout|reset-smoke) ;;
+        *) usage; exit 2 ;;
+    esac
+fi
 cli_args=("$@")
 dry_run=false
 delete_hf_files=false
@@ -44,10 +73,16 @@ for ((i=1; i<${#cli_args[@]}; i++)); do
         --config=*) config=${cli_args[$i]#--config=} ;;
     esac
 done
-[[ -n "$config" && -f "$config" ]] || fail 'Pass --config with an existing local JSON file.'
-
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 toolkit_root=$(cd -- "$script_dir/../.." && pwd)
+if [[ "$test_set" == true && -z "$config" ]]; then
+    config="$toolkit_root/transfer.test.linux.local.json"
+    if [[ ! -f "$config" ]]; then
+        cp -- "$toolkit_root/transfer.test.linux.example.json" "$config"
+    fi
+    cli_args+=(--config "$config")
+fi
+[[ -n "$config" && -f "$config" ]] || fail 'Pass --config with an existing local JSON file.'
 if [[ -n "${ANYHAND_PYTHON:-}" ]]; then
     python_bin=$ANYHAND_PYTHON
 elif [[ -n "${CONDA_PREFIX:-}" && -x "$CONDA_PREFIX/bin/python" ]]; then
@@ -65,7 +100,7 @@ else
 fi
 "$python_bin" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || fail 'Select a working Python 3.10+ interpreter.'
 printf 'Using Python: %s\n' "$python_bin"
-if ! "$python_bin" -c 'import anyhand_toolkit.transfer, requests, huggingface_hub, tqdm' 2>/dev/null; then
+if ! "$python_bin" -c "import $transfer_module, requests, huggingface_hub, tqdm" 2>/dev/null; then
     "$python_bin" -m pip install -e "$toolkit_root[transfer]"
 fi
 
@@ -80,7 +115,7 @@ if [[ "$action" == discover || "$action" == fill || "$action" == run ]]; then
         export DATAVERSE_TOKEN
     fi
 fi
-if [[ "$dry_run" == false && ( "$action" == run || "$action" == publish-card || "$action" == repair-layout || ( "$action" == reset-smoke && "$delete_hf_files" == true ) ) ]]; then
+if [[ "$dry_run" == false && ( "$action" == run || "$action" == publish-card || "$action" == repair-layout || "$action" == prepare-readme || "$action" == publish-readme || ( "$action" == reset-smoke && "$delete_hf_files" == true ) ) ]]; then
     if ! "$python_bin" -c 'from huggingface_hub import get_token; import sys; sys.exit(0 if get_token() else 1)'; then
         [[ -t 0 ]] || fail 'Authenticate interactively with hf auth login, or supply HF_TOKEN locally.'
         printf 'Authenticate with an HF token that can write to your dataset.\n'
@@ -90,4 +125,4 @@ fi
 
 # Credentials entered here belong to this invocation, not the caller's shell.
 # All CLI arguments and its exit code are preserved.
-exec "$python_bin" -u -m anyhand_toolkit.transfer "$@"
+exec "$python_bin" -u -m "$transfer_module" "${cli_args[@]}"
