@@ -11,6 +11,8 @@ from anyhand_toolkit.transfer_hf import repair_layout
 
 @pytest.mark.parametrize("directory,expected", [
     ("train/dpx", "data/train/single/000000.tar"),
+    ("train/graspxl_env", "data/train/interact-env/000000.tar"),
+    ("train/graspxl_indoor", "data/train/interact-indoor/000000.tar"),
     ("test/gxl-indoor", "data/test/interact-indoor/000000.tar"),
     ("train/gxl-ourdoor", "data/train/interact-outdoor/000000.tar"),
     ("eval/gxl-outdoor", "data/eval/interact-outdoor/000000.tar"),

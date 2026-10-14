@@ -433,7 +433,9 @@ toolkit bars. Add `-NoProgress` to disable bars for `fill` or `run`.
 
 The release preserves the Dataverse split folders and renames category folders:
 `dpx` -> `single`, `gxl-indoor` -> `interact-indoor`, and
-`gxl-ourdoor`/`gxl-outdoor` -> `interact-outdoor`. For example,
+`gxl-ourdoor`/`gxl-outdoor` -> `interact-outdoor`. The source names
+`graspxl_env` -> `interact-env` and `graspxl_indoor` -> `interact-indoor`
+are also recognized. For example,
 `train/dpx/000000_000009.tar` containing `000000.tar` uploads as
 `data/train/single/000000.tar`. Original directories, bundle IDs, and member
 names remain in the manifest. Duplicate destination names stop indexing.
@@ -589,3 +591,86 @@ archive decoding, with the same configured timeout. The default memory budget
 is 2 GiB; inherited tighter limits are preserved. Worker BLAS thread pools
 use one thread. As on Windows, this is resource/process isolation and not an
 OS security sandbox for hostile code.
+
+### Audit a completed Hugging Face release
+
+With the transfer dependencies installed and HF access authenticated, compare
+the actual remote TAR inventory and LFS size/SHA-256 metadata with the published
+manifest. Numeric IDs are checked per folder, including filename-prefix changes:
+
+```bash
+python -m anyhand_toolkit.release_audit --repo-id chen-si-02/AnyHand-Dataset --catalogue /path/to/transfer-work/catalogue.json --output outputs/release-audit.json
+```
+
+On Windows, supply the same command with your original catalogue path, such as
+`E:/AnyHand-transfer/catalogue.json`. The catalogue argument is optional; without
+it, the audit cannot verify source bundle coverage. This command downloads only
+release metadata and does not download or decode TAR payloads. Use the pinned
+catalogue from the completed transfer rather than rediscovering the source.
+Exit code 0 means the inventory checks pass and numbering is consecutive, 1
+means inventory checks pass but numeric gaps exist, and 2 means an inventory,
+summary, or source-range mismatch. The report lists missing IDs and distinguishes
+source-catalogue gaps from missing uploads.
+
+## Test-set transfer on Windows
+
+The dedicated test runner transfers Dataverse `doi:10.7910/DVN/B5HHNR` into
+`chen-si-02/AnyHand-Dataset`, under these folders beside `data/train/`:
+
+| Source folder | HF folder |
+|:--|:--|
+| `test/dpx_envmap` | `data/test/single-env` |
+| `test/dpx_indoor` | `data/test/single-indoor` |
+| `test/graspxl_envmap` | `data/test/interact-env` |
+| `test/graspxl_indoor` | `data/test/interact-indoor` |
+
+Create your local profile from `transfer.test.example.json` and set `work_dir`
+to a dedicated directory on the machine doing the transfer:
+
+```powershell
+Copy-Item .\transfer.test.example.json .\transfer.test.local.json
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate-test.ps1 -Action discover
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate-test.ps1 -Action run -MaxBundles 1
+```
+
+After the smoke test succeeds, resume all source files using the same profile:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate-test.ps1 -Action run
+```
+
+An activated Conda environment is used directly. Otherwise the launcher sets up
+`.venv-transfer` using Python on PATH; `-PythonExe` can select the bootstrap
+interpreter. A draft Dataverse API token is prompted locally with hidden input.
+It is separate from the preview-link token. HF authentication uses your locally
+saved token or a login prompt. No token belongs in the profile or Git.
+
+The runner accepts uncompressed TAR-of-TAR bundles and standard TARs. It
+checks exactly `expected_samples` RGB/depth/annotation triplets (1,024 by
+default), then uploads one validated standard TAR and verifies remote size and
+SHA-256 before deleting it. It temporarily holds at most the current source
+archive and one extracted candidate/ready shard. It never fills a 200-shard pool.
+Separate progress bars cover downloading, checksums, indexing, extraction,
+validation, and upload confirmation. The 4-GiB shard size cap is configurable.
+
+On success, upload failure, or handled interruption, temporary downloaded,
+extracted, and corrupt bytes are removed. Checkpoints, source catalogue, and
+small reports remain. After a force-kill or power loss, rerunning clears stale
+payloads first; the current source archive is downloaded again. Confirmed
+uploads are skipped. Archive workers retain the existing timeout/memory limits.
+
+Uploads publish `manifests/test_shards.jsonl` and `transfer_summary_test.json`.
+Training metadata keeps its existing paths. The test runner never updates the
+HF README automatically, including after the final upload. Prepare and review
+the README change separately, then publish it explicitly:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate-test.ps1 -Action prepare-readme
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\migrate-test.ps1 -Action publish-readme
+```
+
+The prepared file is `WORK_DIR/hf_docs/README-test-update.md`. It preserves the
+existing card and adds a test inventory section. Publication refuses an outdated
+plan if the source inventory or remote repository changed after preparation.
+Use `-Action status` to inspect checkpoints, or `-Action retry-quarantine` to
+requeue failed sources/shards before rerunning `-Action run`.

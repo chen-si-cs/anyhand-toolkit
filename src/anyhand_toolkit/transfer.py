@@ -440,6 +440,8 @@ def cli_main(argv=None):
             print(json.dumps(result, indent=2))
             return 0
         config = load_config(args.config)
+        if config.get("target_split") == "test":
+            raise ValueError("Use scripts/windows/migrate-test.ps1 or python -m anyhand_toolkit.test_transfer for the test profile")
         root = Path(config["work_dir"])
         root.mkdir(parents=True, exist_ok=True)
         with exclusive_run(root):

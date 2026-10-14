@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('discover', 'fill', 'run', 'status', 'prepare-card', 'publish-card', 'retry-quarantine', 'repair-layout', 'reset-smoke')]
+    [ValidateSet('discover', 'fill', 'run', 'status', 'prepare-card', 'publish-card', 'retry-quarantine', 'repair-layout', 'reset-smoke', 'prepare-readme', 'publish-readme')]
     [string]$Action,
     [Parameter(Mandatory = $true)]
     [string]$Config,
@@ -9,10 +9,15 @@ param(
     [switch]$NoProgress,
     [string]$PythonExe,
     [switch]$DryRun,
-    [switch]$DeleteHFFiles
+    [switch]$DeleteHFFiles,
+    [switch]$TestSet
 )
 
 $ErrorActionPreference = 'Stop'
+if ($TestSet -and $Action -notin @('discover', 'run', 'status', 'retry-quarantine', 'prepare-readme', 'publish-readme')) {
+    throw 'Use discover, run, status, retry-quarantine, prepare-readme, or publish-readme for the test set.'
+}
+if (-not $TestSet -and $Action -in @('prepare-readme', 'publish-readme')) { throw 'These README actions require -TestSet.' }
 if ($DryRun -and $Action -notin @('repair-layout', 'reset-smoke')) { throw 'DryRun applies only to repair-layout or reset-smoke.' }
 if ($DeleteHFFiles -and $Action -ne 'reset-smoke') { throw 'DeleteHFFiles applies only to reset-smoke.' }
 if ($MaxBundles -gt 0 -and $Action -notin @('fill', 'run', 'reset-smoke')) {
@@ -88,7 +93,7 @@ try {
             [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($dvTokenPointer)
         }
     }
-    if (($Action -in @('run', 'publish-card', 'repair-layout') -or ($Action -eq 'reset-smoke' -and $DeleteHFFiles)) -and -not $DryRun) {
+    if (($Action -in @('run', 'publish-card', 'repair-layout', 'prepare-readme', 'publish-readme') -or ($Action -eq 'reset-smoke' -and $DeleteHFFiles)) -and -not $DryRun) {
         & $pythonPath -c 'from huggingface_hub import get_token; import sys; sys.exit(0 if get_token() else 1)'
         if ($LASTEXITCODE -ne 0) {
             Write-Host 'Authenticate with an HF token that can write to your target dataset.'
@@ -96,7 +101,9 @@ try {
             if ($LASTEXITCODE -ne 0) { throw 'HF authentication failed.' }
         }
     }
-    $transferArguments = @('-m', 'anyhand_toolkit.transfer', $Action, '--config', $configPath)
+    $transferModule = 'anyhand_toolkit.transfer'
+    if ($TestSet) { $transferModule = 'anyhand_toolkit.test_transfer' }
+    $transferArguments = @('-m', $transferModule, $Action, '--config', $configPath)
     if ($MaxBundles -gt 0) { $transferArguments += @('--max-bundles', $MaxBundles.ToString()) }
     if ($NoProgress) { $transferArguments += '--no-progress' }
     if ($DryRun) { $transferArguments += '--dry-run' }

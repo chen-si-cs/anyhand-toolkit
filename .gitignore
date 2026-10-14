@@ -17,3 +17,5 @@ docs/
 .venv-transfer/
 transfer.local.json
 transfer-work/
+
+transfer.test.local.json

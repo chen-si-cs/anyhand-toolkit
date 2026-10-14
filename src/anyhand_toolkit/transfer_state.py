@@ -9,6 +9,7 @@ from .transfer_layout import shard_remote_path, source_directory, check_unique_p
 
 class State:
     def __init__(self, path, catalogue, config):
+        self.target_split = config.get("target_split")
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -29,6 +30,8 @@ class State:
         """)
         identity = dict(catalogue=catalogue, repo_id=config["repo_id"],
                         expected_samples=config["expected_samples"], require_mask=config["require_mask"])
+        if self.target_split is not None:
+            identity["target_split"] = self.target_split
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         existing = self.db.execute("SELECT value FROM settings WHERE key='identity'").fetchone()
         if existing and existing["value"] != digest:
@@ -59,11 +62,11 @@ class State:
         planned = self.layout_plan(include_unchanged=True)
         source = self.bundle(identifier)
         planned.extend(dict(bundle_id=identifier, name=member["name"],
-                            new_path=shard_remote_path(source, member["name"])) for member in members)
+                            new_path=shard_remote_path(source, member["name"], self.target_split)) for member in members)
         check_unique_paths(planned)
         with self.db:
             for ordinal, member in enumerate(members):
-                remote = shard_remote_path(source, member["name"])
+                remote = shard_remote_path(source, member["name"], self.target_split)
                 self.db.execute("""INSERT OR IGNORE INTO shards
                   (bundle_id,name,ordinal,offset,size_bytes,remote_path) VALUES (?,?,?,?,?,?)""",
                   (identifier, member["name"], ordinal, member["offset"], member["size_bytes"], remote))
@@ -76,7 +79,7 @@ class State:
             if row["bundle_id"] not in sources:
                 sources[row["bundle_id"]] = self.bundle(row["bundle_id"])
             result.append({**dict(row), "old_path": row["remote_path"],
-                           "new_path": shard_remote_path(sources[row["bundle_id"]], row["name"])})
+                           "new_path": shard_remote_path(sources[row["bundle_id"]], row["name"], self.target_split)})
         check_unique_paths(result)
         return result if include_unchanged else [row for row in result if row["old_path"] != row["new_path"]]
 

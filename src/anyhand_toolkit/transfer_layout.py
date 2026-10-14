@@ -5,7 +5,10 @@ from .manifest import safe_relative_path
 
 
 CATEGORY_NAMES = {"dpx": "single", "gxl-indoor": "interact-indoor",
-                  "gxl-ourdoor": "interact-outdoor", "gxl-outdoor": "interact-outdoor"}
+                  "gxl-ourdoor": "interact-outdoor", "gxl-outdoor": "interact-outdoor",
+                  "graspxl_env": "interact-env", "graspxl_indoor": "interact-indoor",
+                  "dpx_envmap": "single-env", "dpx_indoor": "single-indoor",
+                  "graspxl_envmap": "interact-env"}
 
 
 class LayoutCollisionError(ValueError):
@@ -20,9 +23,20 @@ def source_directory(bundle):
     return "" if str(parent) == "." else str(parent)
 
 
-def shard_remote_path(bundle, member):
+def shard_remote_path(bundle, member, target_split=None):
     member = safe_relative_path(member)
     directory = source_directory(bundle)
+    if target_split is not None:
+        if target_split != "test":
+            raise LayoutCollisionError("Only the explicit test split is supported here")
+        source_parts = list(PurePosixPath(directory).parts) if directory else []
+        if "train" in source_parts or "train" in member.parts[:-1]:
+            raise LayoutCollisionError("Refusing to route a training source into the test split")
+        categories = {CATEGORY_NAMES.get(part, part) for part in [*source_parts, *member.parts[:-1]]}
+        categories &= {"single-env", "single-indoor", "interact-env", "interact-indoor"}
+        if len(categories) != 1:
+            raise LayoutCollisionError(f"Cannot identify one test category from source directory {directory!r} and member {str(member)!r}")
+        return str(safe_relative_path(f"data/test/{categories.pop()}/{member.name}"))
     relative = PurePosixPath(directory) / member.name if directory else member
     parts = [CATEGORY_NAMES.get(part, part) for part in relative.parts]
     return str(safe_relative_path("/".join(["data", *parts])))

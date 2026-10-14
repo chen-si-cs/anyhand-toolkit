@@ -48,6 +48,7 @@ def index_bundle(request, progress=None):
     from .manifest import safe_relative_path
     path = Path(request["archive"])
     results, names, members = [], set(), []
+    source_kind = None
     # Outer bundles are the uncompressed TAR-of-TARs used for this release.
     with tarfile.open(path, "r:") as archive:
         for member in archive:
@@ -59,7 +60,14 @@ def index_bundle(request, progress=None):
             safe_relative_path(member.name.rstrip("/"))
             if member.isdir():
                 continue
-            if not member.isfile() or not member.name.endswith(".tar"):
+            if not member.isfile():
+                raise ValueError("Archives must contain only regular files/directories")
+            kind = "bundle" if member.name.endswith(".tar") else "standard"
+            if source_kind is None:
+                source_kind = kind
+            if kind != source_kind:
+                raise ValueError("Archive mixes inner TARs and sample files")
+            if kind == "standard" and not request.get("allow_standard_shards", False):
                 raise ValueError("Outer bundles must contain only regular .tar files/directories")
             normalized = member.name.casefold()
             if normalized in names:
@@ -67,13 +75,21 @@ def index_bundle(request, progress=None):
             if not 0 < member.size <= request["max_shard_bytes"]:
                 raise ValueError("Inner shard exceeds size limit or is empty")
             names.add(normalized)
-            results.append(dict(name=member.name, size_bytes=member.size, offset=member.offset_data))
+            if source_kind == "bundle":
+                results.append(dict(name=member.name, size_bytes=member.size, offset=member.offset_data))
     check_tar_end(path, members)
+    if source_kind == "standard":
+        if path.stat().st_size > request["max_shard_bytes"]:
+            raise ValueError("Standard source TAR exceeds shard size limit")
+        name = str(safe_relative_path(request["source_filename"]))
+        if not name.endswith(".tar"):
+            raise ValueError("Standard source filename must end in .tar")
+        results = [dict(name=name, size_bytes=path.stat().st_size, offset=0)]
     if not results:
         raise ValueError("Outer bundle contains no standard TAR shards")
     if progress:
         progress("Index bundle", path.stat().st_size, path.stat().st_size)
-    return {"members": results}
+    return {"members": results, "source_kind": source_kind}
 
 
 def validate_shard(path, expected_samples=1024, require_mask=False, progress=None):

@@ -245,6 +245,7 @@ when present. Upload size and SHA-256 were confirmed through HF metadata.
 Files preserve source split folders, for example `data/train/single/000000.tar`.
 Category folders are renamed: `dpx` becomes `single`, `gxl-indoor` becomes
 `interact-indoor`, and `gxl-ourdoor`/`gxl-outdoor` become `interact-outdoor`.
+`graspxl_env` becomes `interact-env`; `graspxl_indoor` becomes `interact-indoor`.
 `manifests/shards.jsonl` lists paths, sizes, sample counts, SHA-256, and source
 directory/bundle/member identifiers. Split labels are copied from explicit
 source folders when available; use the original release's split definitions.
