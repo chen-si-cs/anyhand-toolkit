@@ -1,5 +1,10 @@
+import io
+import pickle
+import tarfile
+
 import numpy as np
 import pytest
+from PIL import Image
 from anyhand_toolkit import Sample
 
 
@@ -18,3 +23,22 @@ def sample():
     return Sample("00000000", np.full((6, 8, 3), 120, dtype=np.uint8), depth,
                   np.full((6, 8), 255, dtype=np.uint8), [meta])
 
+
+
+@pytest.fixture
+def make_shard():
+    def create(path, samples):
+        with tarfile.open(path, "w") as archive:
+            for sample in samples:
+                fields = {".data.pyd": pickle.dumps(sample.annotations, protocol=4)}
+                for suffix, array in ((".png", sample.rgb), (".depth.png", sample.depth_raw), (".mask.png", sample.mask)):
+                    if array is not None:
+                        stream = io.BytesIO()
+                        Image.fromarray(array).save(stream, format="PNG")
+                        fields[suffix] = stream.getvalue()
+                for suffix, payload in fields.items():
+                    member = tarfile.TarInfo(sample.key + suffix)
+                    member.size = len(payload)
+                    archive.addfile(member, io.BytesIO(payload))
+        return path
+    return create

@@ -1,16 +1,13 @@
-"""Read shards without extracting files; write compatible shards atomically."""
+"""Read released AnyHand shards without extracting or modifying their contents."""
 
 from dataclasses import dataclass
 import glob
 import io
 from pathlib import Path
-import pickle
 import tarfile
-import os
-import tempfile
 import numpy as np
 from PIL import Image
-from .metadata import loads_metadata, validate_annotations, MAX_METADATA_BYTES
+from .metadata import loads_metadata, MAX_METADATA_BYTES
 
 SUFFIXES = (".data.pyd", ".depth.png", ".mask.png", ".jpg", ".jpeg", ".png")
 MAX_MEMBER_BYTES = 64 * 1024 * 1024
@@ -201,54 +198,3 @@ def iter_samples(paths, *, worker_id=0, num_workers=1):
                 fields[suffix] = _read_member(archive, member)
             if current is not None:
                 yield _decode(current, fields, path)
-
-
-def write_shard(path, samples):
-    """Write one standard uncompressed TAR; preserve original annotation values.
-
-    Output RGB is PNG to avoid another lossy JPEG encode. Existing files are
-    never overwritten. This is for subsets/conversions, not modifying originals.
-    """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        raise FileExistsError(path)
-    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".part", dir=path.parent)
-    os.close(fd)
-    try:
-        with tarfile.open(temporary, "w", format=tarfile.PAX_FORMAT) as archive:
-            keys = set()
-            for sample in samples:
-                _split_name(sample.key + ".data.pyd")
-                if sample.key in keys:
-                    raise ValueError(f"Duplicate sample key: {sample.key}")
-                keys.add(sample.key)
-                if sample.rgb.dtype != np.uint8 or sample.rgb.ndim != 3 or sample.rgb.shape[2] != 3:
-                    raise ValueError("RGB must be an H x W x 3 uint8 array")
-                fields = {".data.pyd": pickle.dumps(validate_annotations(sample.annotations), protocol=4)}
-                for suffix, array in ((".png", sample.rgb), (".depth.png", sample.depth_raw), (".mask.png", sample.mask)):
-                    if array is None:
-                        continue
-                    if suffix != ".png" and (array.ndim != 2 or array.shape != sample.rgb.shape[:2]):
-                        raise ValueError("Depth/mask must match RGB height and width")
-                    if suffix == ".depth.png" and array.dtype != np.uint16:
-                        raise ValueError("depth_raw must be uint16")
-                    if suffix == ".mask.png" and array.dtype != np.uint8:
-                        raise ValueError("mask must be uint8")
-                    stream = io.BytesIO()
-                    Image.fromarray(array).save(stream, format="PNG")
-                    fields[suffix] = stream.getvalue()
-                for suffix, payload in sorted(fields.items()):
-                    limit = MAX_METADATA_BYTES if suffix == ".data.pyd" else MAX_MEMBER_BYTES
-                    if len(payload) > limit:
-                        raise ValueError(f"Member exceeds size limit: {sample.key}{suffix}")
-                    member = tarfile.TarInfo(sample.key + suffix)
-                    member.size = len(payload)
-                    archive.addfile(member, io.BytesIO(payload))
-            if not keys:
-                raise ValueError("Cannot write an empty shard")
-        # Hard link is an atomic create-if-absent, avoiding overwrite races.
-        os.link(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-

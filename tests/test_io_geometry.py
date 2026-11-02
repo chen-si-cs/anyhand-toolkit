@@ -4,14 +4,14 @@ import pickle
 import tarfile
 import numpy as np
 import pytest
-from anyhand_toolkit import Shard, iter_samples, write_shard, camera_intrinsics, project_points, unproject_depth
+from anyhand_toolkit import Shard, iter_samples, camera_intrinsics, project_points, unproject_depth
 from anyhand_toolkit.metadata import loads_metadata, MetadataError
 from anyhand_toolkit.cli import main
 
 
-def test_roundtrip_and_units(tmp_path, sample):
+def test_reader_arrays_and_units(tmp_path, sample, make_shard):
     path = tmp_path / "000000.tar"
-    write_shard(path, [sample])
+    make_shard(path, [sample])
     with Shard(path) as shard:
         assert len(shard) == 1 and shard.keys == (sample.key,)
         actual = shard[0]
@@ -54,9 +54,9 @@ def test_K_and_nonsquare_focal(sample):
         camera_intrinsics({"focal_length": -1}, sample.rgb.shape)
 
 
-def test_worker_partition_and_identity(tmp_path, sample):
+def test_worker_partition_and_identity(tmp_path, sample, make_shard):
     for i in range(5):
-        write_shard(tmp_path / f"{i:06d}.tar", [sample])
+        make_shard(tmp_path / f"{i:06d}.tar", [sample])
     workers = [list(iter_samples(tmp_path, worker_id=i, num_workers=2)) for i in range(2)]
     assert [len(w) for w in workers] == [3, 2]
     assert len({s.uid for w in workers for s in w}) == 5
@@ -64,21 +64,6 @@ def test_worker_partition_and_identity(tmp_path, sample):
         list(iter_samples(tmp_path, worker_id=2, num_workers=2))
     with pytest.raises(FileNotFoundError):
         list(iter_samples(tmp_path / "absent*.tar"))
-
-
-def test_writer_refuses_overwrite_and_bad_data(tmp_path, sample):
-    path = tmp_path / "out.tar"
-    write_shard(path, [sample])
-    original = path.read_bytes()
-    with pytest.raises(FileExistsError):
-        write_shard(path, [sample])
-    assert path.read_bytes() == original
-    with pytest.raises(ValueError):
-        write_shard(tmp_path / "duplicate.tar", [sample, sample])
-    assert not (tmp_path / "duplicate.tar").exists()
-    with pytest.raises(ValueError):
-        write_shard(tmp_path / "bad.tar", [replace(sample, depth_raw=sample.depth_raw.astype(float))])
-    assert not list(tmp_path.glob("*.part"))
 
 
 @pytest.mark.parametrize("protocol", [2, 4, 5])
@@ -102,9 +87,9 @@ def test_reject_arbitrary_pickle_globals_and_object_arrays():
         loads_metadata(b"corrupt")
 
 
-def test_interleaved_reader_has_explicit_failure(tmp_path, sample):
+def test_interleaved_reader_has_explicit_failure(tmp_path, sample, make_shard):
     original = tmp_path / "source.tar"
-    write_shard(original, [sample, replace(sample, key="00000001")])
+    make_shard(original, [sample, replace(sample, key="00000001")])
     with tarfile.open(original) as src:
         members = src.getmembers()
         data = [(m.name, src.extractfile(m).read()) for m in members]

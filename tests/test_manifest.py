@@ -2,7 +2,6 @@ import hashlib
 import io
 import json
 import pytest
-from anyhand_toolkit import write_shard
 from anyhand_toolkit.manifest import (ShardRecord, build_manifest, save_manifest, load_manifest,
                                      verify_record, download_record, safe_relative_path)
 
@@ -18,8 +17,8 @@ class Response(io.BytesIO):
         self.headers = headers or {}
 
 
-def test_manifest_build_and_verify(tmp_path, sample):
-    write_shard(tmp_path / "000000.tar", [sample])
+def test_manifest_build_and_verify(tmp_path, sample, make_shard):
+    make_shard(tmp_path / "000000.tar", [sample])
     records = build_manifest([tmp_path / "000000.tar"], tmp_path, split="eval", base_url="https://example.org/release")
     manifest = tmp_path / "manifest.json"
     save_manifest(manifest, records)

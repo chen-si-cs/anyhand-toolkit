@@ -79,7 +79,7 @@ anyhand preview AnyHand/data/test/single-indoor/000000.tar --output outputs/samp
 Use `--key 00000010` with `inspect` or `preview` to select a sample.
 Every command is also available through `python -m anyhand_toolkit`.
 
-The [example notebook](notebooks/01_explore_anyhand.ipynb) also demonstrates hand crops, camera projection, interactive 3D visualization, and a lossless subset round trip:
+The [example notebook](notebooks/01_explore_anyhand.ipynb) also demonstrates hand crops, camera projection, and interactive 3D visualization:
 
 ```bash
 jupyter lab notebooks/01_explore_anyhand.ipynb
@@ -103,23 +103,12 @@ The manifest downloader resumes HTTP partial files and verifies byte size and SH
 For a pinned release, use the same commit in `hf download --revision` and the `--base-url .../resolve/<commit>` URL.
 The manifest downloader supports public HTTP(S) files. For private or gated repositories, use the authenticated Hugging Face CLI.
 
-Build an inventory for a local subset:
+Build an inventory for downloaded shards:
 
 ```bash
-anyhand manifest "AnyHand/data/test/**/*.tar" --root AnyHand --split test --output subset.json
-anyhand verify subset.json --root AnyHand
+anyhand manifest "AnyHand/data/test/**/*.tar" --root AnyHand --split test --output local-shards.json
+anyhand verify local-shards.json --root AnyHand
 ```
-
-## Write a subset
-
-```python
-from anyhand_toolkit import Shard, write_shard
-
-with Shard("AnyHand/data/test/single-indoor/000000.tar") as shard:
-    write_shard("subset.tar", [shard[0], shard[1]])
-```
-
-`write_shard` refuses overwrites, retains annotation values and raw depth, and stores RGB as lossless PNG.
 
 ## Data conventions
 
@@ -137,7 +126,6 @@ python scripts/execute_notebook.py AnyHand/data/test/single-indoor/000000.tar
 ```
 
 Tests use small generated samples and require no dataset download. The two scripts above additionally check a local release shard and execute the notebook.
-GitHub Actions runs tests on Linux and Windows with Python 3.10 and 3.12, including core-only installation and wheel checks.
 
 ## License and citation
 

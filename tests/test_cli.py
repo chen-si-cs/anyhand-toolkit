@@ -1,12 +1,11 @@
 import json
 
-from anyhand_toolkit import write_shard
 from anyhand_toolkit.cli import main
 
 
-def test_inspect_validate_and_manifest(tmp_path, sample, capsys):
+def test_inspect_validate_and_manifest(tmp_path, sample, capsys, make_shard):
     shard = tmp_path / "sample.tar"
-    write_shard(shard, [sample])
+    make_shard(shard, [sample])
     assert main(["inspect", str(shard), "--key", sample.key]) == 0
     inspected = json.loads(capsys.readouterr().out)
     assert inspected["samples"] == 1
@@ -43,9 +42,9 @@ def test_cli_download_release_jsonl(tmp_path, monkeypatch):
                                  url="https://example.org/resolve/main/data/test/one.tar"), str(tmp_path))]
 
 
-def test_cli_preview(tmp_path, sample):
+def test_cli_preview(tmp_path, sample, make_shard):
     shard = tmp_path / "sample.tar"
-    write_shard(shard, [sample])
+    make_shard(shard, [sample])
     image = tmp_path / "preview" / "sample.png"
     html = image.with_suffix(".html")
     assert main(["preview", str(shard), "--output", str(image), "--html", str(html)]) == 0
