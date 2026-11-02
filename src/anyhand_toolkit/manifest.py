@@ -5,12 +5,9 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
-import tarfile
 from urllib.request import Request, urlopen
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 import os
-import shutil
-import tempfile
 
 
 def safe_relative_path(value):
@@ -67,28 +64,43 @@ def save_manifest(path, records):
                                     indent=2) + "\n", encoding="utf-8")
 
 
-def load_manifest(path):
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    if payload.get("schema_version") != 1:
-        raise ValueError("Unsupported manifest schema_version")
-    records = [ShardRecord(**row) for row in payload["shards"]]
+def load_manifest(path, *, base_url=None):
+    path = Path(path)
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".jsonl":
+        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+    else:
+        payload = json.loads(text)
+        if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+            raise ValueError("Unsupported manifest schema_version")
+        rows = payload.get("shards")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Manifest must contain at least one shard record")
+    records = []
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            raise ValueError(f"Manifest record {index} must be an object")
+        fields = {name: row[name] for name in ShardRecord.__dataclass_fields__ if name in row}
+        try:
+            record = ShardRecord(**fields)
+        except TypeError as exc:
+            raise ValueError(f"Invalid manifest record {index}: {exc}") from exc
+        if not record.url and base_url:
+            record = ShardRecord(**{**asdict(record), "url": base_url.rstrip("/") + "/" + quote(record.path)})
+        records.append(record)
     if len({r.path for r in records}) != len(records):
         raise ValueError("Duplicate manifest paths")
     return records
 
 
-def build_manifest(paths, root, *, split=None, base_url=None, bundles=False):
+def build_manifest(paths, root, *, split=None, base_url=None):
     from .io import Shard, resolve_shards
-    from urllib.parse import quote
     root = Path(root).resolve()
     records = []
     for path in resolve_shards(paths):
         relative = path.resolve().relative_to(root).as_posix()
-        if bundles:
-            count = None
-        else:
-            with Shard(path) as shard:
-                count = len(shard)
+        with Shard(path) as shard:
+            count = len(shard)
         records.append(ShardRecord(relative, path.stat().st_size, sha256_file(path), count, split,
                                    base_url.rstrip("/") + "/" + quote(relative) if base_url else None))
     return records
@@ -130,7 +142,7 @@ def download_record(record, root, *, timeout=60):
         state = json.loads(state_path.read_text()) if state_path.exists() else {}
         if state.get("url") not in (None, record.url) or state.get("sha256") not in (None, record.sha256):
             raise ValueError("Partial file belongs to a different release; remove it to retry")
-        headers = {"Accept-Encoding": "identity", "User-Agent": "anyhand-toolkit/0.1"}
+        headers = {"Accept-Encoding": "identity", "User-Agent": "anyhand-toolkit"}
         if offset:
             headers["Range"] = f"bytes={offset}-"
             if state.get("etag"):
@@ -162,44 +174,3 @@ def download_record(record, root, *, timeout=60):
     partial.unlink()
     state_path.unlink(missing_ok=True)
     return path
-
-
-def unpack_bundle(bundle, destination):
-    """Extract only regular .tar members from an outer Dataverse TAR bundle.
-
-    Preserve relative subdirectories, refuse unsafe paths/links and overwrites.
-    Nested shards are copied byte-for-byte; no labels or images are extracted.
-    """
-    destination = Path(destination)
-    with tarfile.open(bundle, "r:*") as archive:
-        members = archive.getmembers()
-        plans, seen = [], set()
-        for member in members:
-            if member.isdir():
-                safe_relative_path(member.name.rstrip("/"))
-                continue
-            if not member.isfile() or not member.name.endswith(".tar"):
-                raise ValueError(f"Bundle must contain only regular TAR shards: {member.name}")
-            path = target_path(destination, member.name)
-            normalized = str(path).casefold() if os.name == "nt" else str(path)
-            if normalized in seen or path.exists():
-                raise FileExistsError(path)
-            seen.add(normalized)
-            plans.append((member, path))
-        if not plans:
-            raise ValueError("Bundle contains no TAR shards")
-        results = []
-        for member, path in plans:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".part", dir=path.parent)
-            try:
-                with os.fdopen(fd, "wb") as out, archive.extractfile(member) as source:
-                    shutil.copyfileobj(source, out, length=1024 * 1024)
-                if Path(temporary).stat().st_size != member.size:
-                    raise ValueError(f"Truncated bundle member: {member.name}")
-                os.link(temporary, path)
-                results.append(path)
-            finally:
-                Path(temporary).unlink(missing_ok=True)
-        return results
-

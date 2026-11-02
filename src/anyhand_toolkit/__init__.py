@@ -3,7 +3,7 @@
 from .io import Sample, Shard, iter_samples, write_shard
 from .geometry import camera_intrinsics, project_points, unproject_depth
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = ["Sample", "Shard", "iter_samples", "write_shard", "camera_intrinsics",
            "project_points", "unproject_depth"]
 

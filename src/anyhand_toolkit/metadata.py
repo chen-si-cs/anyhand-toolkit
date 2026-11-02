@@ -1,10 +1,12 @@
 """Restricted decoding of the legacy [dict] NumPy pickle format."""
 
 import io
+from importlib import import_module
 import pickle
 import numpy as np
 
 MAX_METADATA_BYTES = 8 * 1024 * 1024
+_NUMPY_CORE = "numpy._core" if hasattr(np, "_core") else "numpy.core"
 
 
 class MetadataError(ValueError):
@@ -18,11 +20,9 @@ class _NumpyUnpickler(pickle.Unpickler):
         # NumPy 1.x and 2.x serialize different module paths.
         if module in {"numpy.core.multiarray", "numpy._core.multiarray"}:
             if name in {"_reconstruct", "scalar"}:
-                from numpy.core import multiarray
-                return getattr(multiarray, name)
+                return getattr(import_module(f"{_NUMPY_CORE}.multiarray"), name)
         if module in {"numpy.core.numeric", "numpy._core.numeric"} and name == "_frombuffer":
-            from numpy.core.numeric import _frombuffer
-            return _frombuffer
+            return import_module(f"{_NUMPY_CORE}.numeric")._frombuffer
         raise MetadataError(f"Unsupported pickle global: {module}.{name}")
 
     def persistent_load(self, pid):

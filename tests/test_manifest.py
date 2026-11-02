@@ -1,12 +1,10 @@
 import hashlib
 import io
 import json
-import tarfile
-from pathlib import Path
 import pytest
 from anyhand_toolkit import write_shard
 from anyhand_toolkit.manifest import (ShardRecord, build_manifest, save_manifest, load_manifest,
-                                     verify_record, download_record, unpack_bundle, safe_relative_path)
+                                     verify_record, download_record, safe_relative_path)
 
 
 def record(payload, path="part/000000.tar"):
@@ -33,14 +31,6 @@ def test_manifest_build_and_verify(tmp_path, sample):
         stream.write(b"bad")
     with pytest.raises(ValueError, match="Checksum"):
         verify_record(records[0], tmp_path)
-
-
-def test_bundle_manifest_has_no_sample_count(tmp_path):
-    bundle = tmp_path / "bundle.tar"
-    make_bundle(bundle, ["000000.tar"])
-    records = build_manifest([bundle], tmp_path, bundles=True)
-    assert records[0].samples is None
-    verify_record(records[0], tmp_path)
 
 
 @pytest.mark.parametrize("path", ["../x", "/x", "C:/x", "a\\b", "a/../b", "./x", "a//b", ""])
@@ -104,40 +94,30 @@ def test_complete_partial_finalizes_without_network(tmp_path, monkeypatch):
     assert download_record(r, tmp_path).read_bytes() == payload
 
 
-def make_bundle(path, names, payload=b"tar bytes"):
-    with tarfile.open(path, "w") as out:
-        for name in names:
-            m = tarfile.TarInfo(name)
-            m.size = len(payload)
-            out.addfile(m, io.BytesIO(payload))
+def test_published_jsonl_manifest(tmp_path):
+    row = dict(path="data/test/single-env/000002.tar", size_bytes=10,
+               sha256="a" * 64, samples=1024, split="test",
+               dataverse_file_id=123, source_url="https://example.org/original")
+    path = tmp_path / "test_shards.jsonl"
+    path.write_text(json.dumps(row) + "\n\n", encoding="utf-8")
+    loaded = load_manifest(path, base_url="https://example.org/resolve/revision/")
+    assert loaded == [ShardRecord(row["path"], 10, "a" * 64, 1024, "test",
+                                 "https://example.org/resolve/revision/" + row["path"])]
+    assert load_manifest(path)[0].url is None
 
 
-def test_bundle_byte_preservation_and_no_overwrite(tmp_path):
-    bundle = tmp_path / "bundle.tar"
-    make_bundle(bundle, ["train/000000.tar", "train/000001.tar"])
-    dest = tmp_path / "data"
-    paths = unpack_bundle(bundle, dest)
-    assert len(paths) == 2 and all(p.read_bytes() == b"tar bytes" for p in paths)
-    with pytest.raises(FileExistsError):
-        unpack_bundle(bundle, dest)
+@pytest.mark.parametrize("content", ["", "[]\n", '{"path": "a.tar"}\n'])
+def test_invalid_jsonl_has_clear_error(tmp_path, content):
+    path = tmp_path / "invalid.jsonl"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="Manifest|manifest"):
+        load_manifest(path)
 
 
-@pytest.mark.parametrize("names", [["../escape.tar"], ["a.tar", "a.tar"], ["a.tar", "notes.txt"]])
-def test_bad_bundle_rejected_before_writes(tmp_path, names):
-    bundle = tmp_path / "bundle.tar"
-    make_bundle(bundle, names)
-    with pytest.raises((ValueError, FileExistsError)):
-        unpack_bundle(bundle, tmp_path / "data")
-    assert not (tmp_path / "data").exists()
-
-
-def test_bundle_rejects_symlink(tmp_path):
-    bundle = tmp_path / "bundle.tar"
-    with tarfile.open(bundle, "w") as out:
-        m = tarfile.TarInfo("link.tar")
-        m.type = tarfile.SYMTYPE
-        m.linkname = "../escape.tar"
-        out.addfile(m)
-    with pytest.raises(ValueError):
-        unpack_bundle(bundle, tmp_path / "data")
+def test_duplicate_manifest_paths_rejected(tmp_path):
+    row = dict(path="a.tar", size_bytes=10, sha256="a" * 64)
+    path = tmp_path / "duplicate.jsonl"
+    path.write_text((json.dumps(row) + "\n") * 2, encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate"):
+        load_manifest(path)
 

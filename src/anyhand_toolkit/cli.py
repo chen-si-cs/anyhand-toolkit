@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tarfile
 from .io import Shard, iter_samples
-from .manifest import build_manifest, save_manifest, load_manifest, download_record, verify_record, unpack_bundle
+from .manifest import build_manifest, save_manifest, load_manifest, download_record, verify_record
 
 
 def main(argv=None):
@@ -23,16 +23,14 @@ def main(argv=None):
     manifest.add_argument("--output", required=True)
     manifest.add_argument("--split")
     manifest.add_argument("--base-url", help="Direct-download directory, including /resolve/REVISION for HF")
-    manifest.add_argument("--bundles", action="store_true", help="Hash outer bundles without counting samples")
     for name in ("download", "verify"):
         command = sub.add_parser(name, help="Download/verify manifest files" if name == "download" else "Verify manifest files")
         command.add_argument("manifest")
         command.add_argument("--root", required=True)
         command.add_argument("--split")
         command.add_argument("--limit", type=int, help="Select the first N shards after split filtering")
-    unpack = sub.add_parser("unpack", help="Unpack a TAR-of-TARs Dataverse bundle")
-    unpack.add_argument("bundle")
-    unpack.add_argument("--output", required=True)
+        if name == "download":
+            command.add_argument("--base-url", help="Public HTTP(S) root for manifest paths without URLs")
     preview = sub.add_parser("preview", help="Save a sample preview PNG and optional interactive 3D HTML")
     preview.add_argument("shard")
     preview.add_argument("--key")
@@ -83,11 +81,11 @@ def main(argv=None):
                 raise ValueError("No samples found")
             print(f"Validated {count} samples")
         elif args.command == "manifest":
-            records = build_manifest(args.shards, args.root, split=args.split, base_url=args.base_url, bundles=args.bundles)
+            records = build_manifest(args.shards, args.root, split=args.split, base_url=args.base_url)
             save_manifest(args.output, records)
             print(f"Wrote {len(records)} shard records to {args.output}")
         elif args.command in {"download", "verify"}:
-            records = load_manifest(args.manifest)
+            records = load_manifest(args.manifest, base_url=getattr(args, "base_url", None))
             if args.split:
                 records = [r for r in records if r.split == args.split]
             if args.limit is not None:
@@ -99,9 +97,6 @@ def main(argv=None):
             operation = download_record if args.command == "download" else verify_record
             for index, record in enumerate(records, 1):
                 print(f"[{index}/{len(records)}] {operation(record, args.root)}", flush=True)
-        elif args.command == "unpack":
-            for path in unpack_bundle(args.bundle, args.output):
-                print(path)
     except (OSError, ValueError, KeyError, ImportError, tarfile.TarError) as exc:
         print(f"anyhand: {exc}", file=sys.stderr)
         return 1

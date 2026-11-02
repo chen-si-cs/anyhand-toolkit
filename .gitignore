@@ -1,7 +1,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
-.venv/
+.venv*/
 *.egg-info/
 build/
 dist/
@@ -13,11 +13,7 @@ outputs/
 *.part
 *.part.json
 notebooks/*_executed.ipynb
-docs/
-.venv-transfer/
-transfer.local.json
+transfer*.local.json
 transfer-work/
-
-transfer.test.local.json
-
-transfer.test.linux.local.json
+.env
+.env.*
